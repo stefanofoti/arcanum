@@ -68,15 +68,28 @@ Deployment model: one Arcanum and one Keycloak realm per instance (shared or cus
 
 ## Try it
 
-The prototype runs the whole stack on one machine with a provider mock, so no Google account is needed:
+The prototype runs the whole stack on one machine with a provider mock, so no Google account is needed.
+
+Prerequisites: Docker with Compose v2, `openssl`, `curl`, `jq`, and ports `443` and `8444` free on the host (check with `ss -ltn | grep -E ':(443|8444)\b'`; no output means free). No DNS, Google account or Go toolchain is needed for the steps below.
 
 ```sh
 cd prototype
-./scripts/init.sh        # renders realms and proxy config
-docker compose up -d --wait
-./scripts/check.sh       # smoke test
-./scripts/e2e-arcanum.sh # consent, token, revocation end to end
+./scripts/init.sh                       # once: dev CA, TLS certificate, secrets, realms, proxy config, .env
+docker compose up -d --build --wait     # first run builds 4 images: a few minutes; --wait returns when all services are healthy
+./scripts/check.sh                      # smoke test, ends with "WP 0.1 checks: all passed"
+./scripts/e2e-arcanum.sh                # consent, token, revocation end to end, about 80 s, ends with "WP 0.5 end to end: all passed"
 ```
+
+Instead of building Arcanum locally, run it from the image CI publishes to the GitHub Container Registry (`ghcr.io/stefanofoti/arcanum`, tags `main`, `sha-<short>`, and `X.Y.Z` / `latest` for releases). The other three images (stub backend, stub MCP, test helper) are still built:
+
+```sh
+docker compose -f compose.yaml -f compose.registry.yaml up -d --build --wait
+ARCANUM_REGISTRY_IMAGE=ghcr.io/stefanofoti/arcanum:1.0.0 docker compose -f compose.yaml -f compose.registry.yaml up -d --wait   # a pinned release
+```
+
+If the package is private, run `docker login ghcr.io` first. The image is built and pushed by [.github/workflows/image.yml](.github/workflows/image.yml) on each push to `main` and each `vX.Y.Z` tag.
+
+Then open <https://app1.proto.localhost/debug/headers> (trust `prototype/certs/ca.crt` or accept the warning) and sign in as `alice`, password in `prototype/secrets/test_user_password`. To stop: `docker compose down` (add `-v` to also delete the databases).
 
 See [prototype/README.md](prototype/README.md) for host names, prerequisites and the full list of checks (T1–T23).
 

@@ -70,6 +70,10 @@ secret() { cat "$work/sec/kc_${R}_$1"; }
 # the HTTP status and the message of the page it stopped on (the realm is in Italian).
 web_login() { # account
   local jar=$work/jar.$RANDOM p v ch url out next i
+  # Each denial counts as a failed login for brute-force protection; on a fast runner two
+  # of them inside quickLoginCheckMilliSeconds lock the user ("utente disabilitato") and mask
+  # what the test checks. Clear that state; the lockout itself is not under test here.
+  [[ -n ${U:-} ]] && adm DELETE "/$R/attack-detection/brute-force/users/$U" -o /dev/null
   p=$(pkce); v=${p% *}; ch=${p#* }
   url="$KC/realms/$R/protocol/openid-connect/auth?client_id=app1&response_type=code&scope=openid&kc_idp_hint=google"
   url+="&redirect_uri=$(jq -rn --arg u "$CALLBACK" '$u|@uri')&code_challenge=$ch&code_challenge_method=S256&state=s1&nonce=n1"

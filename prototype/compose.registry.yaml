@@ -1,0 +1,20 @@
+# Overlay: run the Arcanum services from the image in the container registry
+# instead of building ../arcanum. Use it with the base file:
+#
+#   docker compose -f compose.yaml -f compose.registry.yaml up -d --wait
+#
+# ARCANUM_REGISTRY_IMAGE (default ghcr.io/stefanofoti/arcanum:main) picks the
+# image; set it in .env or the shell, e.g. ghcr.io/stefanofoti/arcanum:1.0.0.
+# If the package is private, `docker login ghcr.io` first. The overlay wins over
+# ARCANUM_IMAGE_SHARED and ARCANUM_IMAGE_ACME of .env.
+services:
+  arcanum:
+    image: ${ARCANUM_REGISTRY_IMAGE:-ghcr.io/stefanofoti/arcanum:main}
+    pull_policy: missing
+  arcanum-acme:
+    image: ${ARCANUM_REGISTRY_IMAGE:-ghcr.io/stefanofoti/arcanum:main}
+    pull_policy: missing
+  provider-mock:
+    image: ${ARCANUM_REGISTRY_IMAGE:-ghcr.io/stefanofoti/arcanum:main}
+    pull_policy: missing
+    build: !reset null

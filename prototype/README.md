@@ -81,7 +81,9 @@ The two Arcanum services are what two instances would run (design section 4.4); 
 
 ## Run it
 
-Requirements: Docker with Compose v2, `openssl`, `curl`, `jq`, and port 443 free. `t-provider.sh` also needs Go on the `PATH`. The browser scripts need the `playwright` npm package: if it is installed outside the repository, pass its `node_modules` with `NODE_PATH`. With the stack on Google, give each Google secret file mode 644 (Arcanum runs as uid 10001) inside a directory of mode 700.
+To run Arcanum and the provider mock from the registry image instead of building `../arcanum`, add the overlay [compose.registry.yaml](compose.registry.yaml): `docker compose -f compose.yaml -f compose.registry.yaml up -d --wait`. `ARCANUM_REGISTRY_IMAGE` (default `ghcr.io/stefanofoti/arcanum:main`) picks the image and overrides `ARCANUM_IMAGE_SHARED` and `ARCANUM_IMAGE_ACME` of `.env`. The image is published by `.github/workflows/image.yml`.
+
+Requirements: Docker with Compose v2, `openssl`, `curl`, `jq`, and ports 443 (Caddy) and 8444 (Keycloak admin console) free on the host: `ss -ltn | grep -E ':(443|8444)\b'` prints nothing when they are. If another service holds them, stop it first, or `compose up` fails with "port is already allocated". To keep a second checkout's containers and volumes apart from an existing one, set another Compose project name (`export COMPOSE_PROJECT_NAME=<name>` in every shell that runs the scripts); the two copies cannot run at the same time, since both publish those ports. `t-provider.sh` also needs Go on the `PATH`. The browser scripts need the `playwright` npm package: if it is installed outside the repository, pass its `node_modules` with `NODE_PATH`. With the stack on Google, give each Google secret file mode 644 (Arcanum runs as uid 10001) inside a directory of mode 700.
 
 ```sh
 ./scripts/init.sh                 # once: dev CA, TLS certificate, secrets, values files, .env (HOST_SUFFIX=... to choose the names)
