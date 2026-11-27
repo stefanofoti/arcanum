@@ -1,0 +1,289 @@
+# Arcanum Phase 0 prototype (WP 0.1). Run scripts/init.sh once, then
+# `docker compose up -d --wait`. See README.md.
+name: arcanum-proto
+
+x-healthcheck: &hc
+  interval: 5s
+  timeout: 3s
+  retries: 30
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, keycloak_db_password,
+              arcanum_shared-instance_db_password, arcanum_customer-acme_db_password]
+    volumes:
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      <<: *hc
+      test: ["CMD-SHELL", "pg_isready -U postgres -d keycloak && pg_isready -U postgres -d arcanum && pg_isready -U postgres -d arcanum_acme"]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "redis-cli", "ping"]
+
+  keycloak:
+    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8}   # set per release by ../ops/keycloak/upgrade.sh
+    command: ["start-dev", "--import-realm"]
+    env_file: .env   # realm-import placeholders: client secrets, test-user password
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_HOSTNAME: https://auth${HOST_SUFFIX:?run scripts/init.sh}
+      KC_HOSTNAME_ADMIN: https://auth${HOST_SUFFIX}:8444   # console and master realm: LAN-only listener of Caddy
+      KC_PROXY_HEADERS: xforwarded
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"   # /metrics on the management port 9000, not published (../ops/keycloak/status.sh)
+      KC_EVENT_METRICS_USER_ENABLED: "true"   # login failures as a counter
+      KC_TRUSTSTORE_PATHS: /certs/ca.crt   # the Google mock's TLS certificate (WP 0.2)
+    volumes:
+      - ./keycloak/realms:/opt/keycloak/data/import:ro
+      - ./keycloak/themes:/opt/keycloak/themes:ro   # login theme "arcanum"
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      <<: *hc
+      retries: 60
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "443:443"
+      # Keycloak admin console. Published on the host, but Caddy answers only
+      # sources in ADMIN_ALLOW (default: the LAN 10.8.1.0/24, the host itself and
+      # Docker networks). ADMIN_BIND narrows the bind to one host address.
+      - "${ADMIN_BIND:-0.0.0.0}:8444:8444"
+    environment:
+      HOST_SUFFIX: ${HOST_SUFFIX}   # site names in the Caddyfile
+      ADMIN_ALLOW: ${ADMIN_ALLOW:-10.8.1.0/24 127.0.0.1/8 172.16.0.0/12}   # sources of the admin listener
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/arcanum.d:/etc/caddy/arcanum.d:ro   # callback routes, one file per instance (../ops/onboard.sh)
+      - ./caddy/apps.d:/etc/caddy/apps.d:ro   # application routes rendered by scripts/init.sh (../ops/proxy)
+      - ./certs/proto.crt:/certs/proto.crt:ro
+      - ./certs/proto.key:/certs/proto.key:ro
+    networks:
+      default:
+        aliases:
+          - auth${HOST_SUFFIX}
+          - app1${HOST_SUFFIX}
+          - app1-acme${HOST_SUFFIX}
+          - app2${HOST_SUFFIX}
+          - v2probe${HOST_SUFFIX}
+          - mcp${HOST_SUFFIX}
+          - arcanum${HOST_SUFFIX}
+          - arcanum-acme${HOST_SUFFIX}
+          - google-mock${HOST_SUFFIX}
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+
+  oauth2-proxy-app1:   # rendered by scripts/init.sh from ../ops/proxy/templates (WP 1.4)
+    extends: { file: oauth2-proxy.d/app1.compose.yaml, service: oauth2-proxy-app1 }
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt   # trusts the prototype CA for the issuer URL
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    depends_on:
+      keycloak: { condition: service_healthy }
+      caddy: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  backend-app1:
+    build:
+      context: ..
+      dockerfile: prototype/stub-backend/Dockerfile
+    image: arcanum-proto/stub-backend
+    environment:
+      SERVICE_NAME: backend-app1
+      ISSUER: https://auth${HOST_SUFFIX}/realms/shared-instance
+      AUDIENCE: app1-api
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt   # JWKS through Caddy
+      # WP 0.7: Arcanum caller app1-backend, mandatory policy on /app/. Plain
+      # HTTP to the Arcanum of its instance on the Compose network (R24).
+      ARCANUM_API: http://arcanum:8443/v1
+      ARCANUM_INTEGRATION: drive-file
+      ARCANUM_RETURN_URL: https://app1${HOST_SUFFIX}/connections/result
+      SERVICE_TOKEN_URL: https://auth${HOST_SUFFIX}/realms/shared-instance/protocol/openid-connect/token
+      SERVICE_CLIENT_ID: app1-backend
+      SERVICE_CLIENT_SECRET_FILE: /run/secrets/kc_shared-instance_app1-backend
+    secrets: [kc_shared-instance_app1-backend]
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+
+  # Application 2 on the shared instance: bearer clients only. Used by T6.
+  backend-app2:
+    image: arcanum-proto/stub-backend
+    environment:
+      SERVICE_NAME: backend-app2
+      ISSUER: https://auth${HOST_SUFFIX}/realms/shared-instance
+      AUDIENCE: app2-api
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    depends_on:
+      backend-app1: { condition: service_started }   # same image, built once
+
+  mcp-app1:
+    build: ./stub-mcp
+
+  # One Arcanum per instance (decision 38). In production each runs in its
+  # instance's Compose file; here two services stand for two instances, each
+  # with its own values file, database, role, master key, OAuth clients and
+  # sync client. Same template, same image. The public listener (8080) gets
+  # only the OAuth callback, through Caddy; the caller API (8443) is plain
+  # HTTP on the Compose network and is never published (R24).
+  arcanum:   # instance shared-instance: applications 1 and 2
+    # One image tag per release, set per instance by ../ops/upgrade.sh (E3);
+    # by default the image built from ../arcanum with provider-mock.
+    image: ${ARCANUM_IMAGE_SHARED:-arcanum-proto/arcanum:dev}
+    pull_policy: never
+    command: ["-config", "/etc/arcanum/arcanum.yaml"]
+    # Replaces each ${...} of the template. Not required by Compose, so that
+    # the project loads while an instance has no values file (before
+    # ../ops/onboard.sh, after ../ops/decommission.sh); Arcanum itself refuses
+    # to start with a name unset.
+    env_file: [{ path: ./arcanum/values/shared-instance.env, required: false }]
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt   # JWKS of the auth host through Caddy
+    volumes:
+      # template.yaml (provider mock) or template.google.yaml (PROTO_PROVIDER=google)
+      - ./arcanum/${ARCANUM_CONFIG:?run scripts/init.sh}:/etc/arcanum/arcanum.yaml:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    secrets:   # the instance's own files, under the names the template uses
+      - { source: arcanum_shared-instance_db_password, target: arcanum_db_password }
+      - { source: arcanum_shared-instance_master_v1, target: arcanum_master_v1 }
+      - { source: google_app1, target: google_app1 }
+      - { source: google_app2, target: google_app2 }
+      - { source: kc_shared-instance_arcanum-sync, target: kc_arcanum_sync }
+    depends_on:
+      postgres: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
+      provider-mock: { condition: service_started }   # builds the dev image
+    restart: on-failure
+    healthcheck: &arcanum_hc
+      <<: *hc
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+
+  # Instance customer-acme: always on the provider mock. Brought up and
+  # taken down by ../ops/onboard.sh and ../ops/decommission.sh: the
+  # secret files below are placed by onboard.sh, and destroyed by
+  # decommission.sh together with the database.
+  arcanum-acme:
+    image: ${ARCANUM_IMAGE_ACME:-arcanum-proto/arcanum:dev}
+    pull_policy: never
+    command: ["-config", "/etc/arcanum/arcanum.yaml"]
+    env_file: [{ path: ./arcanum/values/customer-acme.env, required: false }]
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt
+    volumes:
+      - ./arcanum/template.yaml:/etc/arcanum/arcanum.yaml:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
+    secrets:
+      - { source: arcanum_customer-acme_db_password, target: arcanum_db_password }
+      - { source: arcanum_customer-acme_master_v1, target: arcanum_master_v1 }
+      - { source: arcanum_customer-acme_google_app1, target: google_app1 }
+      - { source: arcanum_customer-acme_google_app2, target: google_app2 }
+      - { source: arcanum_customer-acme_kc_arcanum_sync, target: kc_arcanum_sync }
+    depends_on:
+      postgres: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
+      provider-mock: { condition: service_started }
+    restart: on-failure
+    healthcheck: *arcanum_hc
+
+  # Prototype only: nginx as the edge instead of Caddy, as the first consumer
+  # runs it (scripts/t-nginx.sh). Started only with --profile nginx, on
+  # 127.0.0.1:9443. Its application and callback routes are rendered from
+  # ../ops/proxy (EDGE=nginx) into nginx/apps.d and nginx/arcanum.d.
+  nginx:
+    image: nginx:1.28-alpine
+    profiles: [nginx]
+    ports:
+      - "127.0.0.1:9443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/tls.conf:/etc/nginx/tls.conf:ro
+      - ./nginx/apps.d:/etc/nginx/apps.d:ro
+      - ./nginx/arcanum.d:/etc/nginx/arcanum.d:ro
+      - ./certs/proto.crt:/certs/proto.crt:ro
+      - ./certs/proto.key:/certs/proto.key:ro
+
+  # Prototype only: a shell on the Compose network, standing for a caller of
+  # the instance. The scripts reach the caller API through it
+  # (docker compose exec toolbox curl ...), since that API is not published.
+  toolbox:
+    image: curlimages/curl:8.11.1
+    entrypoint: ["sleep", "infinity"]
+    init: true
+
+  # Google-compatible provider mock (internal/providermock).
+  # Its image is the dev image of Arcanum (one binary for both), built here.
+  provider-mock:
+    image: arcanum-proto/arcanum:dev
+    build:
+      context: ../arcanum
+      secrets: [extra_ca]
+      args: { VERSION: dev }
+    entrypoint: ["provider-mock"]
+    command:
+      - -listen=:8090
+      - -issuer=https://google-mock${HOST_SUFFIX}
+      - -client=google-app1:/run/secrets/mock_google_app1:https://arcanum${HOST_SUFFIX}/v1/oauth/callback
+      - -client=google-app2:/run/secrets/google_app2:https://arcanum${HOST_SUFFIX}/v1/oauth/callback
+      # The clients of customer-acme: one per application and per instance (decision 41).
+      - -client=google-app1-acme:/run/secrets/mock_google_app1_acme:https://arcanum-acme${HOST_SUFFIX}/v1/oauth/callback
+      - -client=google-app2-acme:/run/secrets/mock_google_app2_acme:https://arcanum-acme${HOST_SUFFIX}/v1/oauth/callback
+      # Login client of the Keycloak identity provider "google" (WP 0.2), one broker endpoint per realm
+      # (allow-test: the temporary realm of scripts/t-allowlist.sh).
+      - -client=google-login:/run/secrets/google_login:https://auth${HOST_SUFFIX}/realms/shared-instance/broker/google/endpoint,https://auth${HOST_SUFFIX}/realms/customer-acme/broker/google/endpoint,https://auth${HOST_SUFFIX}/realms/allow-test/broker/google/endpoint
+      # V9 and V14 checks (scripts/t-provider.sh): the probe's loopback redirect.
+      - -client=google-probe:/run/secrets/google_probe:http://127.0.0.1:8765/callback
+    secrets: [mock_google_app1, google_app2, mock_google_app1_acme, mock_google_app2_acme, google_login, google_probe]
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+
+secrets:
+  postgres_password:          { file: ./secrets/postgres_password }
+  keycloak_db_password:       { file: ./secrets/keycloak_db_password }
+  arcanum_shared-instance_db_password: { file: ./secrets/arcanum_shared-instance_db_password }
+  arcanum_customer-acme_db_password:   { file: ./secrets/arcanum_customer-acme_db_password }
+  kc_shared-instance_app1:    { file: ./secrets/kc_shared-instance_app1 }
+  kc_shared-instance_app1-backend: { file: ./secrets/kc_shared-instance_app1-backend }
+  arcanum_shared-instance_master_v1:   { file: ./secrets/arcanum_shared-instance_master_v1 }
+  arcanum_customer-acme_master_v1:     { file: ./secrets/arcanum_customer-acme_master_v1 }
+  # Arcanum's google-app1: the mock's secret, or the Google client's secret file
+  # named to scripts/init.sh (PROTO_PROVIDER=google), which stays outside the repository.
+  google_app1:                { file: "${ARCANUM_GOOGLE_APP1_SECRET_FILE}" }
+  mock_google_app1:           { file: ./secrets/google_app1 }
+  google_app2:                { file: ./secrets/google_app2 }
+  mock_google_app1_acme:      { file: ./secrets/google_app1_acme }
+  mock_google_app2_acme:      { file: ./secrets/google_app2_acme }
+  google_login:               { file: ./secrets/google_login }
+  google_probe:               { file: ./secrets/google_probe }
+  kc_shared-instance_arcanum-sync: { file: ./secrets/kc_shared-instance_arcanum-sync }
+  kc_customer-acme_arcanum-sync:   { file: ./secrets/kc_customer-acme_arcanum-sync }
+  # The Arcanum of customer-acme reads copies placed by ../ops/onboard.sh (E1):
+  # the files above belong to the mock and to the realm, which stand for the
+  # provider console and the realm template.
+  arcanum_customer-acme_google_app1:     { file: ./secrets/arcanum_customer-acme_google_app1 }
+  arcanum_customer-acme_google_app2:     { file: ./secrets/arcanum_customer-acme_google_app2 }
+  arcanum_customer-acme_kc_arcanum_sync: { file: ./secrets/arcanum_customer-acme_kc_arcanum_sync }
+  # Build only: CA bundle of a TLS-intercepting proxy, if any (see ../arcanum/Dockerfile).
+  extra_ca:                   { file: "${EXTRA_CA_FILE:-/dev/null}" }
+
+volumes:
+  pgdata:

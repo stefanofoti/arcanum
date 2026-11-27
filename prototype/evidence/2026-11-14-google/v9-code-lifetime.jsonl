@@ -1,0 +1,8 @@
+{"check":"code-lifetime","delay":"30s","new_refresh_token":true,"ok":true,"paste":true,"status":200,"waited_s":30}
+{"check":"revoke","status":200}
+{"check":"code-lifetime","delay":"2m0s","new_refresh_token":true,"ok":true,"paste":true,"status":200,"waited_s":120}
+{"check":"revoke","status":200}
+{"check":"code-lifetime","delay":"5m0s","new_refresh_token":true,"ok":true,"paste":true,"status":200,"waited_s":300}
+{"check":"revoke","status":200}
+{"check":"code-lifetime","delay":"6m0s","new_refresh_token":true,"ok":true,"paste":true,"status":200,"waited_s":360}
+{"check":"revoke","status":200}

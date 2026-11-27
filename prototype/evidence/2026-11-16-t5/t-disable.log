@@ -1,0 +1,33 @@
+Set-up: erin with a browser session, a bearer JWT and a connection delegated to app1-ingest
+  ok   connection conn_EADSJWIUPZLUYHAVN655URUZF2 of erin, delegated to app1-ingest
+  ok   before: cookie works
+  ok   before: login works
+  ok   before: refresh works
+  ok   before: bearer works
+  ok   before: user works
+  ok   before: job works
+erin disabled at 2026-11-16T16:51:16Z; bearer JWT expires 299 s later; Arcanum's disabled-users check every 5s
+  login refused after 0 s (invalid_grant)
+  refresh refused after 0 s (invalid_grant)
+  user refused after 3 s (owner_suspended)
+  job refused after 4 s (owner_suspended)
+  cookie refused after 300 s (302)
+  bearer refused after 330 s (401)
+Results (limit 330 s)
+  ok   cookie: last success at 298 s, refused at 300 s with 302
+  ok   login: last success at none s, refused at 0 s with invalid_grant
+  ok   refresh: last success at none s, refused at 0 s with invalid_grant
+  ok   bearer: last success at 328 s, refused at 330 s with 401
+  ok   user: last success at 1 s, refused at 3 s with owner_suspended
+  ok   job: last success at 1 s, refused at 4 s with owner_suspended
+  ok   still refused at the end: cookie (302)
+  ok   still refused at the end: login (invalid_grant)
+  ok   still refused at the end: refresh (invalid_grant)
+  ok   still refused at the end: bearer (401)
+  ok   still refused at the end: user (invalid_user_token)
+  ok   still refused at the end: job (owner_suspended)
+Restore
+  ok   erin enabled again: the job gets a token after 5 s
+  ok   erin can sign in again
+
+T5: passed

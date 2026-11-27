@@ -1,0 +1,26 @@
+[package]
+name = "arcanum-jwt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "JWT validation for backends behind Arcanum's Keycloak realm (JWKS cache, iss, aud, exp). Same behaviour as the npm package @arcanum/jwt."
+license = "UNLICENSED"
+publish = false
+
+[features]
+# HTTP JWKS source built on reqwest (rustls). Without it, give the verifier your own JwksSource.
+reqwest = ["dep:reqwest"]
+
+[dependencies]
+jsonwebtoken = { version = "9", default-features = false }
+serde_json = "1"
+base64 = "0.22"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[[example]]
+name = "verify"
+required-features = ["reqwest"]

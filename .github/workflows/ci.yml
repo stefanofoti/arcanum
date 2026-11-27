@@ -1,0 +1,66 @@
+# WP 1.12. The steps are ci/run.sh, so a red run reproduces locally with the
+# same command. `static` and `stack` run on every push and pull request,
+# `slow` nightly and on demand. The logs of each step are uploaded.
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule: [{ cron: "17 3 * * *" }]
+  workflow_dispatch:
+
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+env:
+  CI: "true"
+  BUILDX_BAKE_ENTITLEMENTS_FS: "0"
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: ci/run.sh static
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: static-logs, path: ci/out/, if-no-files-found: ignore }
+
+  api:
+    # Arcanum's Go tests (T7-T18 on the provider mock, in process) and the
+    # OpenAPI file: valid, and every call the tests make validated against it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install openapi-spec-validator jsonschema pyyaml referencing
+      - run: ci/run.sh api
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: api-logs, path: ci/out/, if-no-files-found: ignore }
+
+  stack:
+    # T1-T6 and the prototype checks on the provider mock, from nothing.
+    needs: static
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Playwright (the browser steps of T4 and the login test)
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright@1.64.0
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
+      - run: CI_FRESH=1 ci/run.sh stack
+      - name: Slow tests (nightly and on demand)
+        if: github.event_name != 'pull_request' && github.event_name != 'push'
+        run: ci/run.sh slow
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: stack-logs, path: ci/out/, if-no-files-found: ignore }

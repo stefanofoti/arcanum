@@ -1,0 +1,12 @@
+{
+  "name": "@arcanum/jwt",
+  "version": "0.1.0",
+  "description": "JWT validation for backends behind Arcanum's Keycloak realm (JWKS cache, iss, aud, exp). Same behaviour as the Rust crate arcanum-jwt.",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts"],
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "license": "UNLICENSED",
+  "private": true
+}

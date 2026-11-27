@@ -1,0 +1,118 @@
+# Prototype routing. Each host name is <host>{$HOST_SUFFIX} (scripts/lib/hosts.sh):
+# auth.proto.localhost by default, auth-arcanum-test.example.test with a
+# real domain. Browsers reach them on 127.0.0.1 (*.localhost, or DNS records);
+# inside the Compose network they are aliases of this container.
+{
+	admin localhost:2019
+}
+
+(tls_dev) {
+	tls /certs/proto.crt /certs/proto.key
+}
+
+# Keycloak: one server, realms shared-instance and customer-acme.
+# Public listener: no admin console, no admin API, no master realm. The realm
+# endpoints, /resources and /.well-known stay.
+auth{$HOST_SUFFIX} {
+	import tls_dev
+	@admin path /admin /admin/* /realms/master /realms/master/*
+	handle @admin {
+		respond 404
+	}
+	handle {
+		reverse_proxy keycloak:8080
+	}
+}
+
+# Keycloak admin console (KC_HOSTNAME_ADMIN): its own port, answered only to
+# {$ADMIN_ALLOW}. Anything else gets 403, before the request reaches Keycloak.
+auth{$HOST_SUFFIX}:8444 {
+	import tls_dev
+	@lan remote_ip {$ADMIN_ALLOW}
+	handle @lan {
+		reverse_proxy keycloak:8080
+	}
+	handle {
+		respond 403
+	}
+}
+
+# Application 1 on the shared instance (realm shared-instance): oauth2-proxy, bearer bypass.
+# Rendered by scripts/init.sh from ../ops/proxy/templates (WP 1.4).
+import apps.d/*.caddy
+
+# Application 2 on the shared instance: bearer clients only (T6).
+app2{$HOST_SUFFIX} {
+	import tls_dev
+	reverse_proxy backend-app2:8080
+}
+
+# MCP server of application 1: a resource server with its own audience (Phase 3).
+mcp{$HOST_SUFFIX} {
+	import tls_dev
+	reverse_proxy mcp-app1:8080
+}
+
+# One Arcanum per instance (decision 38), each on its own callback host
+# (R26). Only GET /v1/oauth/callback is routed to an Arcanum (R24, T19):
+# no health check, no caller API; every other path answers 404 here.
+(arcanum_callback) {
+	import tls_dev
+	@callback {
+		method GET
+		path /v1/oauth/callback
+	}
+	handle @callback {
+		reverse_proxy {args[0]}:8080
+	}
+	handle {
+		respond 404
+	}
+}
+
+# The callback route of each instance is a file in arcanum.d/, written by
+# ../ops/onboard.sh (E1) and removed by ../ops/decommission.sh (E4):
+#   <callback host> {
+#   	import arcanum_callback <Arcanum service>
+#   }
+# scripts/init.sh writes the two of the prototype on a fresh set-up.
+import arcanum.d/*.caddy
+
+# Provider mock: consent pages for the browser.
+google-mock{$HOST_SUFFIX} {
+	import tls_dev
+	reverse_proxy provider-mock:8090
+}
+
+# V2 probe (prototype only). forward_auth answered by Caddy itself, once
+# without and once with an Authorization header, to see whether a header the
+# client sends with the same name reaches the upstream. The upstream echoes
+# the headers it receives.
+http://:8081 {
+	handle /allow-without {
+		respond 200
+	}
+	handle /allow-with {
+		header Authorization "Bearer from-auth-service"
+		header X-Auth-Request-User "from-auth-service"
+		respond 200
+	}
+}
+
+v2probe{$HOST_SUFFIX} {
+	import tls_dev
+	handle /without {
+		forward_auth localhost:8081 {
+			uri /allow-without
+			copy_headers Authorization X-Auth-Request-User
+		}
+		respond `{"authorization":"{http.request.header.Authorization}","user":"{http.request.header.X-Auth-Request-User}"}`
+	}
+	handle /with {
+		forward_auth localhost:8081 {
+			uri /allow-with
+			copy_headers Authorization X-Auth-Request-User
+		}
+		respond `{"authorization":"{http.request.header.Authorization}","user":"{http.request.header.X-Auth-Request-User}"}`
+	}
+}

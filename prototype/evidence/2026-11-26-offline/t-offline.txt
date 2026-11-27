@@ -1,0 +1,18 @@
+1. The session outlives the SSO session (idle 60 s, maximum 120 s)
+  signed in                                                          ok: 200
+  offline session of bob for app1                                    ok: 1
+  no SSO session left after 150 s                                    ok: 0
+  browser request after the SSO session ended                        ok: 200
+  token refreshed with the offline token                             ok: refreshed (iat 1795690814 -> 1795690965)
+2. Sign-out
+  browser request after sign-out                                     ok: refused (HTTP 302)
+  offline sessions of bob for app1 left in Keycloak                  1 (finding, not a check)
+3. Administrator logout, as ops/offboard.sh
+  signed in again                                                    ok: 200
+  offline sessions of bob for app1 listed after the logout           1 (finding, not a check)
+  browser session after the administrator logout                     ok: refused after 301 s (HTTP 302)
+4. User disabled
+  signed in again                                                    ok: 200
+  browser session after disabling                                    ok: refused after 301 s (HTTP 302)
+t-offline passed
+restored: realm timeouts, client app1, user bob, oauth2-proxy-app1

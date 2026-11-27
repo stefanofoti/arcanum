@@ -1,0 +1,26 @@
+JWT Authorization Grant, identity provider 'google' (oidc, mock), client app1-login
+  assertion: jti                                                 absent; aud google-login; lifetime 3600 s
+  linked user, aud = login client (allowClientIdAsAudience)      ok: 200 refresh_token=no
+    access token                                                 {"azp":"app1-login","aud":"account","typ":"Bearer","life":300,"sid":false,"session_state":false}
+    its sub is the Keycloak id of the linked user                ok: 73ad2888-302e-41da-ac5a-8cd8767fba38
+    realm user sessions of native-alice after the grant          0
+  same assertion again, reuse allowed                            ok: 200 refresh_token=no
+  account with no linked user                                    ok: 400 invalid_grant: User not found
+  linked user, disabled                                          ok: 400 invalid_grant: User is not enabled
+  linked user with a required action                             ok: 400 invalid_grant: Account is not fully set up
+  ID token of another client of the provider (aud google-app1)   ok: 400 invalid_grant: Invalid token audience
+Assertion age (maxAllowedAssertionExpiration = 5 s; the mock's exp is always iat + 3600)
+  fresh assertion                                                ok: 200 refresh_token=no
+  same assertion 8 s after iat                                   ok: 400 invalid_grant: Token was issued too far in the past to be used now
+Reuse not allowed (possible on type oidc only)
+  first use of an assertion with no jti                          ok: 400 invalid_grant: Token jti claim is required
+Audience
+  aud = login client, allowClientIdAsAudience off                ok: 400 invalid_grant: Invalid token audience
+  client audience {google: google-app1}: token of google-app1    ok: 200 refresh_token=no
+  client audience {google: google-app1}: token of google-login   ok: 400 invalid_grant: Invalid token audience
+Standard Token Exchange V2 after the grant (question 6)
+  requested access_token                                         ok: access_token refresh_token=no
+  requested refresh_token                                        ok: invalid_request: Refresh token not valid as requested_token_type because creating a new session is needed
+  requested refresh_token, scope offline_access                  ok: invalid_request: Refresh token not valid as requested_token_type because creating a new session is needed
+
+all checks passed

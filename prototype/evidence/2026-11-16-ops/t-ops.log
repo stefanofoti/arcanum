@@ -1,0 +1,64 @@
+0. Starting point
+  ok   arcanum-acme is healthy
+  ok   customer-acme holds 1 connection(s)
+1. E4: decommission customer-acme
+  ok   dry run changes nothing and asks for --confirm customer-acme/1
+      |   backups of arcanum_acme: 1 file(s) under /path/to/arcanum/prototype/backups
+      |   secret arcanum_db_password: /path/to/arcanum/prototype/secrets/arcanum_customer-acme_db_password 
+      |   secret arcanum_master_v1: /path/to/arcanum/prototype/secrets/arcanum_customer-acme_master_v1 
+      |   secret google_app1: /path/to/arcanum/prototype/secrets/arcanum_customer-acme_google_app1 
+      |   secret google_app2: /path/to/arcanum/prototype/secrets/arcanum_customer-acme_google_app2 
+      |   secret kc_arcanum_sync: /path/to/arcanum/prototype/secrets/arcanum_customer-acme_kc_arcanum_sync 
+      |   values file: /path/to/arcanum/prototype/arcanum/values/customer-acme.env 
+      |   custody: master_v1 
+      | 
+      | == 1. Remove the callback route
+      |   ok   callback host arcanum-acme-arcanum-test.example.test no longer routed (answer: 200)
+      | 
+      | == 2. Revoke every connection at the provider
+      |   warn conn_PPHK67SPC4QACO5TW3YWDFWU26: no caller could revoke it (last answer 401)
+      | error: 1 connection(s) left: give a --revoke-caller for their OAuth clients (google-app1). Nothing destroyed; the route stays removed.
+  ok   decommission with a caller that may not revoke stops before destroying
+  ok   decommission runs
+  ok   no arcanum-acme container
+  ok   no database arcanum_acme, no role
+  ok   no callback route, no values file
+  ok   no secret file of the Arcanum of customer-acme
+  ok   no custody entry
+  ok   callback host no longer reaches an Arcanum (200)
+  ok   the Arcanum of shared-instance is untouched
+2. E1: onboard customer-acme
+  ok   onboard runs
+  ok   status.sh: healthy, no alert
+  ok   custody holds v1
+      | Onboarding the Arcanum of instance customer-acme (arcanum-acme, project /path/to/arcanum/prototype)
+      | 
+      | == 1. Inputs
+      |   ok   values for every ${NAME} of the template: ARCANUM_DB_NAME ARCANUM_DB_ROLE GOOGLE_APP1_CLIENT_ID GOOGLE_APP2_CLIENT_ID INSTANCE_HOST_SUFFIX KEYCLOAK_ISSUER PROVIDER_MOCK_URL 
+      |   ok   operator secrets: google_app1 google_app2 kc_arcanum_sync
+      |   ok   generated here: arcanum_db_password arcanum_master_v1
+      |   ok   the Compose service mounts each secret from /path/to/arcanum/prototype/secrets
+      | 
+      | == 2. The instance has no Arcanum yet
+      | error: arcanum-acme has a container already: decommission first, or this is the wrong instance
+  ok   onboarding again is refused
+  ok   alice connects on the new instance (conn_HXL62JOGCMTQV3VRPOK2RUG36S)
+  ok   token released (200)
+3. E2: backup and restore with the key from custody
+  ok   backup
+  ok   backup check: database included, no key, custody holds the versions used
+  ok   disaster: database and host key gone
+  ok   restore runs
+  ok   the restored connection is there
+  ok   token released with the key from custody (200)
+4. E3: upgrade to a release and back
+  ok   upgrade to 0.1.0-proto.1
+  ok   version visible: 0.1.0-proto.1
+      | 
+      | == Release arcanum-proto/arcanum:0.0.0-nomatch for customer-acme
+      | error: image arcanum-proto/arcanum:0.0.0-nomatch says release 'dev' (label 'dev'), not 0.0.0-nomatch
+  ok   a tag that is not the release inside is refused
+  ok   back to dev
+  ok   token released after the upgrades (200)
+
+Stream E on the prototype: all passed

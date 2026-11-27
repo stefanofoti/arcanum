@@ -1,0 +1,135 @@
+{
+  "realm": "customer-acme",
+  "displayName": "app1 (acme)",
+  "rpEntityName": "Prototype realm customer-acme",
+  "applications": [
+    {
+      "id": "app1",
+      "audience": "app1-api",
+      "redirectUris": [
+        "https://app1-acme${HOST_SUFFIX}/oauth2/callback"
+      ],
+      "postLogoutRedirectUris": [
+        "https://app1-acme${HOST_SUFFIX}/*"
+      ],
+      "name": "Application 1, browser sessions through oauth2-proxy"
+    }
+  ],
+  "callers": [
+    {
+      "id": "app1-backend",
+      "name": "Caller: application 1 backend"
+    },
+    {
+      "id": "app1-ingest",
+      "name": "Caller: application 1 ingest job (delegations only)"
+    },
+    {
+      "id": "app2-backend",
+      "name": "Caller: application 2 backend"
+    }
+  ],
+  "identityProviders": [
+    {
+      "alias": "google",
+      "displayName": "${GOOGLE_IDP_DISPLAY_NAME}",
+      "providerId": "${GOOGLE_IDP_TYPE}",
+      "config": {
+        "issuer": "${GOOGLE_IDP_ISSUER}",
+        "authorizationUrl": "${GOOGLE_IDP_AUTHORIZATION_URL}",
+        "tokenUrl": "${GOOGLE_IDP_TOKEN_URL}",
+        "userInfoUrl": "${GOOGLE_IDP_USERINFO_URL}",
+        "jwksUrl": "${GOOGLE_IDP_JWKS_URL}",
+        "useJwksUrl": "true",
+        "validateSignature": "true",
+        "clientId": "${GOOGLE_IDP_CLIENT_ID}",
+        "clientSecret": "${GOOGLE_LOGIN_SECRET}",
+        "clientAuthMethod": "client_secret_post"
+      }
+    }
+  ],
+  "extraClients": [
+    {
+      "clientId": "proto-tester",
+      "name": "Prototype only: user tokens for scripted tests (password grant)",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience app1-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "app1-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "proto-tester-app2",
+      "name": "Prototype only: user tokens for application 2 (password grant)",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience app2-api",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "app2-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "email": "alice@customer-acme.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Test",
+      "enabled": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KC_TEST_USER_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "bob",
+      "email": "bob@customer-acme.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Test",
+      "enabled": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${KC_TEST_USER_PASSWORD}",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

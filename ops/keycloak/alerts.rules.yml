@@ -1,0 +1,87 @@
+# Prometheus alert rules for the central Keycloak (WP 1.11, design section 9.10).
+# The thresholds are the ones of status.sh. Scrape jobs this file expects:
+#   keycloak           the management port 9000 of Keycloak (/metrics), on the management network only
+#   blackbox_keycloak  a blackbox_exporter http probe of the public issuer URL
+#   postgres           postgres_exporter of the Postgres that holds the Keycloak database
+#   node               node_exporter with the textfile collector (the two metrics written by
+#                      backup.sh and restore.sh when BACKUP_METRIC_FILE and DRILL_METRIC_FILE are set)
+# Keycloak counters restart from zero when it restarts; the rules use rates.
+# Not run in the prototype (no Prometheus there): checked for syntax only; the
+# metric names are those the prototype's Keycloak 26.8 exposes (ops/keycloak/status.sh reads them).
+groups:
+  - name: keycloak
+    rules:
+      - alert: KeycloakDown
+        expr: up{job="keycloak"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Keycloak does not answer its management port. Every instance is affected (decision 22)." }
+      - alert: KeycloakPublicIssuerDown
+        expr: probe_success{job="blackbox_keycloak"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "The public issuer URL does not answer 200: logins fail on every instance." }
+      - alert: KeycloakRestarted
+        expr: process_uptime_seconds{job="keycloak"} < 300
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "Keycloak restarted in the last 5 minutes." }
+      - alert: KeycloakServerErrors
+        expr: sum(rate(http_server_requests_seconds_count{job="keycloak",status=~"5.."}[5m])) > 0
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Keycloak answers 5xx." }
+      - alert: KeycloakSlowTokenEndpoint
+        expr: >
+          sum(rate(http_server_requests_seconds_sum{job="keycloak",uri="/realms/{realm}/protocol/{protocol}/token"}[10m]))
+          / sum(rate(http_server_requests_seconds_count{job="keycloak",uri="/realms/{realm}/protocol/{protocol}/token"}[10m])) > 1
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Mean latency of the token endpoint is above 1 second for 10 minutes: first symptom of an identity outage." }
+      - alert: KeycloakLoginFailuresAboveBaseline
+        # 5 times the weekly average, and at least 0.2 failures per second.
+        expr: >
+          sum(rate(keycloak_user_events_total{job="keycloak",event="login",error!=""}[5m])) > 0.2
+          and sum(rate(keycloak_user_events_total{job="keycloak",event="login",error!=""}[5m]))
+              > 5 * avg_over_time(sum(rate(keycloak_user_events_total{job="keycloak",event="login",error!=""}[5m]))[7d:1h])
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Login failures are well above the weekly baseline." }
+      - alert: KeycloakDatabasePoolExhausted
+        expr: agroal_available_count{job="keycloak",datasource="default"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "No free database connection in Keycloak's pool." }
+      - alert: KeycloakHeapHigh
+        expr: sum(jvm_memory_used_bytes{job="keycloak",area="heap"}) / max(jvm_memory_max_bytes{job="keycloak",area="heap",id="G1 Old Gen"}) > 0.9
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Heap above 90 % of its maximum for 10 minutes." }
+      - alert: KeycloakCertificateExpiresSoon
+        expr: probe_ssl_earliest_cert_expiry{job="blackbox_keycloak"} - time() < 21 * 86400
+        for: 1h
+        labels: { severity: warn }
+        annotations: { summary: "The TLS certificate of the issuer expires in less than 21 days." }
+  - name: keycloak-recovery
+    rules:
+      - alert: KeycloakBackupOld
+        expr: time() - keycloak_backup_last_success_timestamp_seconds > 26 * 3600
+        for: 0m
+        labels: { severity: page }
+        annotations: { summary: "No successful Keycloak backup in 26 hours (daily dump plus slack)." }
+      - alert: KeycloakBackupMetricMissing
+        expr: absent(keycloak_backup_last_success_timestamp_seconds)
+        for: 1h
+        labels: { severity: page }
+        annotations: { summary: "The backup job has never reported: the alert above cannot fire." }
+      - alert: KeycloakRestoreDrillOverdue
+        expr: time() - keycloak_restore_drill_last_success_timestamp_seconds > 365 * 86400
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "No successful restore drill in a year (OP2). Run ops/keycloak/restore.sh on the newest set." }
+      - alert: PostgresWalArchivingStalled
+        # The RPO of 5 minutes (OP2) holds only while WAL is archived. Production only.
+        expr: time() - pg_stat_archiver_last_archive_time{job="postgres"} > 300 or increase(pg_stat_archiver_failed_count{job="postgres"}[10m]) > 0
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "WAL archiving of the Keycloak Postgres is late or failing: the RPO of 5 minutes is not met." }

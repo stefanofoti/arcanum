@@ -1,0 +1,943 @@
+openapi: 3.1.0
+info:
+  title: Arcanum caller API
+  version: "1"
+  summary: Delegated OAuth connections, refresh and token release for backends.
+  description: |
+    API version 1 of Arcanum, the connections service of one instance (design
+    section 6, `docs/arcanum-design.md`). One Arcanum per instance: it trusts one
+    issuer, the Keycloak realm of its instance, and no request, response or
+    identifier carries a realm.
+
+    **Two listeners.** The *caller listener* is plain HTTP on the instance's
+    internal Docker network, never published. The *public listener* serves only
+    the OAuth callback and the health checks; the reverse proxy routes only the
+    callback to it. A call on the caller listener always carries a service
+    token: the network is not a proof.
+
+    **Two proofs.** `Authorization: Bearer <service token>` names the calling
+    backend (client-credentials grant of a Keycloak client with a service
+    account, audience `arcanum`). `X-User-Token: <user JWT>` names the user the
+    request is for (the JWT the backend received, audience one of the caller's
+    `user_token_audiences`, no `act` claim).
+
+    **Tokens.** An access token appears only in the answer of `POST /v1/tokens`,
+    always with `Cache-Control: no-store`. A caller keeps it in memory until 60
+    seconds before `expires_at` and never writes it to disk or a database. A
+    refresh token never leaves Arcanum.
+
+    **Errors.** Every error answer, except those of the health checks and the
+    callback page, is `application/problem+json` with a stable `code` on which
+    the caller decides. A `429` carries `Retry-After`.
+
+    **Identifiers.** Opaque, with a prefix: `conn_`, `evt_`, `cmp_`. Timestamps
+    are RFC 3339 in UTC.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: http://arcanum:8443
+    description: Caller listener, on the instance's internal network (R24). Host name is a placeholder.
+tags:
+  - name: Connections
+    description: Starting, completing, reading and revoking a connection.
+  - name: Tokens
+    description: Release of a provider access token.
+  - name: Delegations
+    description: What a background job may use on a user's connection.
+  - name: Events
+    description: Changes of state, read by polling.
+  - name: Operations
+    description: Health checks.
+
+security:
+  - serviceToken: []
+
+paths:
+  /v1/integrations:
+    get:
+      tags: [Connections]
+      operationId: listIntegrations
+      summary: Integrations the caller may use
+      description: Id, provider, scopes and owner types of each integration among the caller's. No user JWT.
+      security:
+        - serviceToken: []
+      responses:
+        "200":
+          description: The caller's integrations.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [integrations]
+                properties:
+                  integrations:
+                    type: array
+                    items: { $ref: "#/components/schemas/Integration" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /v1/connections/authorize:
+    post:
+      tags: [Connections]
+      operationId: authorizeConnection
+      summary: Start a connection
+      description: |
+        Returns the consent URL for an integration. Also used to re-authorize
+        and to add scopes. The consent URL always forces consent (`prompt=consent`),
+        carries PKCE S256 and the integration's scopes plus `openid email`.
+        `return_url` must equal one of the caller's `return_urls`: same scheme,
+        host, port and path, no query or fragment. `delegations` are applied
+        only when the connection is completed. A `suspended` connection cannot
+        be re-authorized. At most 10 states are pending per (caller, user), and
+        10 requests a minute are allowed per (caller, user).
+      security:
+        - serviceToken: []
+          userToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthorizeRequest" }
+      responses:
+        "200":
+          description: The consent URL. The state in it is single use and expires in 10 minutes.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthorizeResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /v1/oauth/callback:
+    get:
+      tags: [Connections]
+      operationId: oauthCallback
+      summary: OAuth redirect URI of the instance
+      description: |
+        The redirect URI registered at the provider, on the public listener
+        (`https://arcanum.<instance host>/v1/oauth/callback`). It checks `state`,
+        keeps the provider code encrypted and redirects the browser to the return
+        URL with a completion code valid for 5 minutes. It never creates the
+        connection (R1). If the consent did not succeed, it redirects with
+        `status=error&code=consent_denied` or `status=error&code=state_expired`.
+        If `state` is missing, unknown or already used there is no return URL to
+        trust: it answers `400` with an HTML page. Every answer carries
+        `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+
+        The parameters of the return URL prove nothing: the backend shows the
+        outcome only after `POST /v1/connections/complete` has answered.
+      security: []
+      servers:
+        - url: https://arcanum.example.ch
+          description: Public listener of the instance. Host name is a placeholder.
+      parameters:
+        - name: state
+          in: query
+          description: The single-use state of the consent. Absent on a malformed link.
+          schema: { type: string }
+        - name: code
+          in: query
+          description: The provider's authorization code.
+          schema: { type: string }
+        - name: error
+          in: query
+          description: The provider's error, if the consent was refused.
+          schema: { type: string }
+      responses:
+        "302":
+          description: |
+            To the return URL, with `completion=cmp_...` or with
+            `status=error&code=consent_denied|state_expired`. The body is a
+            short HTML link to the same URL, written by the HTTP library: ignore it.
+          headers:
+            Location:
+              description: The caller's return URL with Arcanum's query parameters.
+              required: true
+              schema: { type: string, format: uri }
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+            Referrer-Policy: { $ref: "#/components/headers/NoReferrer" }
+          content:
+            text/html:
+              schema: { type: string }
+        "400":
+          description: The state is missing, unknown or already used.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+            Referrer-Policy: { $ref: "#/components/headers/NoReferrer" }
+          content:
+            text/html:
+              schema: { type: string }
+        "500":
+          description: Something went wrong; a short HTML page.
+          content:
+            text/html:
+              schema: { type: string }
+
+  /v1/connections/complete:
+    post:
+      tags: [Connections]
+      operationId: completeConnection
+      summary: Complete a connection
+      description: |
+        Creates or updates the connection. Called by the backend that serves the
+        return URL, with the user JWT of the user signed in in that browser (R1).
+        The completion code must belong to the calling caller and to that user,
+        be unexpired and unused; a repeat by the same user returns the same
+        connection. If the user granted only some scopes the answer is still
+        `200`: `integrations[].satisfied` is `false` for those not covered.
+        Records `connection.created`, `connection.restored` or
+        `connection.scopes_changed` in the same transaction.
+      security:
+        - serviceToken: []
+          userToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [completion]
+              properties:
+                completion:
+                  type: string
+                  description: The completion code from the return URL.
+                  pattern: "^cmp_[A-Za-z0-9_-]+$"
+      responses:
+        "200":
+          description: The connection.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/tokens:
+    post:
+      tags: [Tokens]
+      operationId: getAccessToken
+      summary: Get an access token
+      description: |
+        Returns a valid provider access token, refreshing it when needed. It can
+        be repeated without side effects.
+
+        With a user JWT, `owner.id` is omitted: the owner is the JWT user.
+        Without one (a job), `owner.id` is required and the caller must hold a
+        delegation on that connection for that integration; if no connection
+        exists the answer is `403 delegation_required`, not `409`.
+
+        A `suspended` connection releases no token. The returned token has at
+        least 5 minutes of remaining life; `min_ttl_seconds` asks for more, up to
+        1800. If `return_url` and a user JWT are present, `connection_required`,
+        `reauth_required` and `insufficient_scope` carry an `authorize_url`.
+        While an operator has paused release, the answer is `503 release_paused`.
+      security:
+        - serviceToken: []
+        - serviceToken: []
+          userToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TokenRequest" }
+      responses:
+        "200":
+          description: An access token. Keep it in memory only.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /v1/connections:
+    get:
+      tags: [Connections]
+      operationId: listConnections
+      summary: List connections
+      description: |
+        The connections visible to the caller (R8), without tokens: those whose
+        OAuth client is used by at least one of the caller's integrations. In id
+        order, paged with `limit` and `after`. A user JWT, if sent, plays no part.
+        Revoked connections are not listed.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: owner_type
+          in: query
+          schema: { type: string, enum: [user, tenant] }
+        - name: owner_id
+          in: query
+          schema: { type: string }
+        - name: integration
+          in: query
+          description: One of the caller's integrations.
+          schema: { type: string }
+        - name: limit
+          in: query
+          description: Page size.
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+        - name: after
+          in: query
+          description: The `next_after` of the previous page.
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of connections.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [connections]
+                properties:
+                  connections:
+                    type: array
+                    items: { $ref: "#/components/schemas/Connection" }
+                  next_after:
+                    type: string
+                    description: Present only when more connections follow; pass it as `after`.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /v1/connections/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+    get:
+      tags: [Connections]
+      operationId: getConnection
+      summary: One connection
+      description: The same document as in the list. A connection outside the caller's visibility answers `404`.
+      security:
+        - serviceToken: []
+      responses:
+        "200":
+          description: The connection.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Connection" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+    delete:
+      tags: [Connections]
+      operationId: revokeConnection
+      summary: Revoke a connection
+      description: |
+        Revokes the grant at the provider, deletes the connection with its
+        encrypted data and delegations, and records `connection.revoked`. With a
+        user JWT it must be the owner's; without one the caller needs `may_revoke`
+        (otherwise `401 invalid_user_token`). Once deleted the connection no
+        longer exists: a repeat answers `404`, which the caller treats as done.
+      security:
+        - serviceToken: []
+          userToken: []
+        - serviceToken: []
+      responses:
+        "204":
+          description: Revoked and deleted.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /v1/connections/{id}/delegations/{caller}:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+      - name: caller
+        in: path
+        required: true
+        description: The id of the caller that receives (or loses) the delegation.
+        schema: { type: string }
+    put:
+      tags: [Delegations]
+      operationId: putDelegation
+      summary: Create or replace a delegation
+      description: |
+        Always with the owner's user JWT. The same rules as `delegations` in
+        `authorize`: the target is in the calling caller's `may_delegate_to`, and
+        each integration is the target's and on the connection's OAuth client.
+        A `suspended` connection cannot be changed.
+      security:
+        - serviceToken: []
+          userToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [integrations]
+              properties:
+                integrations:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200":
+          description: The delegation as stored.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delegation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+    delete:
+      tags: [Delegations]
+      operationId: deleteDelegation
+      summary: Remove a delegation
+      description: Always with the owner's user JWT. Idempotent, so a delegation that is not there is already removed.
+      security:
+        - serviceToken: []
+          userToken: []
+      responses:
+        "204":
+          description: Removed.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /v1/events:
+    get:
+      tags: [Events]
+      operationId: listEvents
+      summary: Read events
+      description: |
+        Events of the connections the caller can see, in id order. Poll every 30
+        seconds (10 to 60 allowed); while `has_more` is true read again at once.
+        The cursor is the id of the last event read; store it in the backend's
+        database in the same transaction as the changes the event causes.
+        `after` omitted starts from the oldest retained event. `next_cursor` is the
+        id of the last event returned, or the `after` value when none is
+        returned, or `null` when neither exists. Only events committed more than 5
+        seconds ago are returned. Events are kept 7 days: a cursor below the
+        highest purged id answers `410 cursor_expired`; reconcile with
+        `GET /v1/connections` and read again without a cursor.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: after
+          in: query
+          schema: { type: string, pattern: "^evt_[0-9A-F]{14}$" }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      responses:
+        "200":
+          description: A page of events.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [events, next_cursor, has_more]
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: "#/components/schemas/Event" }
+                  next_cursor:
+                    type: [string, "null"]
+                    pattern: "^evt_[0-9A-F]{14}$"
+                  has_more:
+                    type: boolean
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "410": { $ref: "#/components/responses/CursorExpired" }
+        "422": { $ref: "#/components/responses/Invalid" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /healthz:
+    get:
+      tags: [Operations]
+      operationId: healthz
+      summary: Liveness
+      description: On both listeners. No credential.
+      security: []
+      responses:
+        "200":
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ok }
+  /readyz:
+    get:
+      tags: [Operations]
+      operationId: readyz
+      summary: Readiness
+      description: |
+        On both listeners. No credential. Ready when the database answers and
+        the active master key and every version listed can be read.
+      security: []
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ready }
+        "503":
+          description: Not ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: not_ready }
+
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Client-credentials grant of the caller's Keycloak client on the realm of
+        its own instance. Verified: signature, issuer equal to the instance's
+        realm, `aud` = `arcanum`, `azp` = the id of a configured caller. Renew it
+        before it expires; a `401 invalid_service_token` that persists is a
+        configuration error.
+    userToken:
+      type: apiKey
+      in: header
+      name: X-User-Token
+      description: |
+        The user JWT the backend received with the request. Verified: same issuer
+        and signature, expiry, `aud` among the caller's `user_token_audiences`,
+        no `act` claim.
+
+  headers:
+    NoStore:
+      description: Always `no-store`.
+      schema: { type: string, const: no-store }
+    NoReferrer:
+      description: Always `no-referrer`.
+      schema: { type: string, const: no-referrer }
+    RetryAfter:
+      description: Seconds until the limit has a place again.
+      required: true
+      schema: { type: integer, minimum: 1 }
+
+  parameters:
+    ConnectionId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: "^conn_[0-9A-Z]+$" }
+
+  responses:
+    Unauthorized:
+      description: |
+        `invalid_service_token`: missing, expired, from another issuer, or of a
+        caller that is not configured. `invalid_user_token`: a user JWT missing
+        where required, expired or with a non-allowed audience; also a `DELETE`
+        without a user JWT by a caller without `may_revoke`.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: |
+        `caller_not_allowed`, `owner_mismatch`, `owner_suspended`,
+        `delegation_required`, `delegation_not_allowed`,
+        `impersonation_not_allowed`, `return_url_not_allowed`.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: '`connection_not_found`: no such connection, or outside the caller''s visibility.'
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Conflict:
+      description: |
+        `connection_required`, `reauth_required` and `insufficient_scope` carry
+        `integration` and, when asked for with a return URL and a user JWT,
+        `authorize_url`; `external_account_mismatch`.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    CursorExpired:
+      description: '`cursor_expired`: the cursor is older than the 7-day retention.'
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Invalid:
+      description: |
+        `invalid_request`: a body or parameter that is invalid, with `detail`;
+        `invalid_completion`: the completion code is unknown, expired, used, or
+        was issued to another caller, or the provider rejected the code.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    RateLimited:
+      description: |
+        `rate_limited`: a limit is exceeded. `limit` names it (`requests`,
+        `tokens`, `authorize`, `pending_states`, `refresh`). Retry after
+        `Retry-After`.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ProviderError:
+      description: |
+        `provider_error`: the provider answered with an error that is not the
+        user's, for example `invalid_client`. Alert the team; no user notification.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InternalError:
+      description: |
+        `internal_error`: something failed inside Arcanum (for example a stored
+        value that does not decrypt). Nothing is released. Retry later; if it
+        persists, alert the operator.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unavailable:
+      description: |
+        `provider_unavailable`: the provider cannot be reached; retry with
+        backoff, the connection stays `active`. `release_paused`: an operator
+        paused token release; retry with backoff, no user notification.
+      headers:
+        Cache-Control: { $ref: "#/components/headers/NoStore" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      description: An error, as `application/problem+json`. Decide on `code`.
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        code:
+          type: string
+          enum:
+            - invalid_service_token
+            - invalid_user_token
+            - caller_not_allowed
+            - owner_mismatch
+            - owner_suspended
+            - delegation_required
+            - delegation_not_allowed
+            - impersonation_not_allowed
+            - return_url_not_allowed
+            - connection_not_found
+            - connection_required
+            - reauth_required
+            - insufficient_scope
+            - external_account_mismatch
+            - cursor_expired
+            - invalid_completion
+            - invalid_request
+            - rate_limited
+            - provider_error
+            - provider_unavailable
+            - release_paused
+            - internal_error
+        integration:
+          type: string
+          description: The integration a `409` is about.
+        authorize_url:
+          type: string
+          format: uri
+          description: The consent URL, on `connection_required`, `reauth_required` and `insufficient_scope`.
+        detail:
+          type: string
+          description: What is invalid, on `invalid_request`.
+        limit:
+          type: string
+          enum: [requests, tokens, authorize, pending_states, refresh]
+          description: Which limit, on `rate_limited`.
+      additionalProperties: false
+
+    Owner:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [user, tenant]
+          description: "`user` is the JWT user. `tenant` answers `422 invalid_request` until Phase 4."
+        id:
+          type: string
+          description: Required without a user JWT; with one it is omitted or equal to the JWT subject.
+
+    Integration:
+      type: object
+      additionalProperties: false
+      required: [id, provider, scopes, owner_types]
+      properties:
+        id: { type: string }
+        provider: { type: string, enum: [google] }
+        scopes:
+          type: array
+          items: { type: string }
+        owner_types:
+          type: array
+          items: { type: string, enum: [user, tenant] }
+
+    DelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [caller, integrations]
+      properties:
+        caller:
+          type: string
+          description: Must be in the calling caller's `may_delegate_to`.
+        integrations:
+          type: array
+          minItems: 1
+          items: { type: string }
+
+    Delegation:
+      type: object
+      additionalProperties: false
+      required: [caller, integrations]
+      properties:
+        caller: { type: string }
+        integrations:
+          type: array
+          items: { type: string }
+
+    AuthorizeRequest:
+      type: object
+      additionalProperties: false
+      required: [integration, return_url]
+      properties:
+        integration: { type: string }
+        owner: { $ref: "#/components/schemas/Owner" }
+        return_url:
+          type: string
+          format: uri
+          description: Exactly one of the caller's `return_urls`; no query or fragment.
+        delegations:
+          type: array
+          items: { $ref: "#/components/schemas/DelegationRequest" }
+
+    AuthorizeResponse:
+      type: object
+      additionalProperties: false
+      required: [authorize_url, expires_at]
+      properties:
+        authorize_url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }
+
+    TokenRequest:
+      type: object
+      additionalProperties: false
+      required: [integration]
+      properties:
+        integration: { type: string }
+        owner: { $ref: "#/components/schemas/Owner" }
+        return_url:
+          type: string
+          format: uri
+          description: Optional. With a user JWT, errors that need a consent then carry `authorize_url`.
+        min_ttl_seconds:
+          type: integer
+          minimum: 0
+          maximum: 1800
+          description: Remaining life the token must have; at least 300 whatever is asked.
+
+    ExternalAccount:
+      type: object
+      additionalProperties: false
+      required: [sub, email]
+      properties:
+        sub: { type: string }
+        email: { type: string }
+
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_at, scopes, connection_id, external_account]
+      properties:
+        access_token: { type: string }
+        token_type: { const: Bearer }
+        expires_at: { type: string, format: date-time }
+        scopes:
+          type: array
+          items: { type: string }
+        connection_id: { type: string, pattern: "^conn_[0-9A-Z]+$" }
+        external_account: { $ref: "#/components/schemas/ExternalAccount" }
+
+    IntegrationStatus:
+      type: object
+      additionalProperties: false
+      required: [id, satisfied]
+      properties:
+        id: { type: string }
+        satisfied:
+          type: boolean
+          description: Whether the granted scopes cover the integration.
+
+    Connection:
+      type: object
+      additionalProperties: false
+      required: [id, owner, oauth_client, provider, status, granted_scopes, external_account, integrations, delegations, created_at, last_refresh_at, last_error]
+      properties:
+        id: { type: string, pattern: "^conn_[0-9A-Z]+$" }
+        owner:
+          type: object
+          additionalProperties: false
+          required: [type, id]
+          properties:
+            type: { type: string, enum: [user, tenant] }
+            id: { type: string }
+        oauth_client: { type: string }
+        provider: { type: string, enum: [google] }
+        status:
+          type: string
+          enum: [active, needs_reauth, suspended]
+          description: A revoked connection no longer exists; `revoked` appears only in the payload of `connection.revoked`.
+        granted_scopes:
+          type: array
+          items: { type: string }
+        external_account: { $ref: "#/components/schemas/ExternalAccount" }
+        integrations:
+          type: array
+          description: The caller's integrations on this connection's OAuth client.
+          items: { $ref: "#/components/schemas/IntegrationStatus" }
+        delegations:
+          type: array
+          items: { $ref: "#/components/schemas/Delegation" }
+        created_at: { type: string, format: date-time }
+        last_refresh_at: { type: [string, "null"], format: date-time }
+        last_error:
+          type: [string, "null"]
+          description: The last provider error code, or null.
+
+    Event:
+      type: object
+      additionalProperties: false
+      required: [id, type, occurred_at, connection]
+      properties:
+        id: { type: string, pattern: "^evt_[0-9A-F]{14}$" }
+        type:
+          type: string
+          enum:
+            - connection.created
+            - connection.scopes_changed
+            - connection.needs_reauth
+            - connection.suspended
+            - connection.restored
+            - connection.revoked
+        occurred_at: { type: string, format: date-time, description: Authoritative. }
+        connection:
+          type: object
+          additionalProperties: false
+          required: [id, owner, oauth_client, status, integrations]
+          properties:
+            id: { type: string, pattern: "^conn_[0-9A-Z]+$" }
+            owner:
+              type: object
+              additionalProperties: false
+              required: [type, id]
+              properties:
+                type: { type: string, enum: [user, tenant] }
+                id: { type: string }
+            oauth_client: { type: string }
+            status:
+              type: string
+              enum: [active, needs_reauth, suspended, revoked]
+              description: "`revoked` only in `connection.revoked`. After a re-enable, `connection.restored` carries the state the connection returned to."
+            integrations:
+              type: array
+              items: { type: string }
+        reason:
+          type: string
+          description: |
+            On `needs_reauth` (`invalid_grant`, `interaction_required`,
+            `admin_policy`), `suspended` (`owner_disabled`), `restored` after a
+            re-enable (`owner_enabled`) and `revoked` (`revoked_by_owner`,
+            `revoked_by_caller`, `user_deleted`, `suspension_expired`, `admin`).
+          enum:
+            - invalid_grant
+            - interaction_required
+            - admin_policy
+            - owner_disabled
+            - owner_enabled
+            - revoked_by_owner
+            - revoked_by_caller
+            - user_deleted
+            - suspension_expired
+            - admin

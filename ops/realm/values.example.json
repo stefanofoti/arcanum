@@ -1,0 +1,20 @@
+{
+  "realm": "acme",
+  "displayName": "Acme",
+  "rpEntityName": "Acme",
+  "defaultLocale": "it",
+  "applications": [
+    { "id": "app1", "audience": "app1-api",
+      "redirectUris": ["https://app1.example.ch/oauth2/callback"],
+      "postLogoutRedirectUris": ["https://app1.example.ch/*"] }
+  ],
+  "callers": [
+    { "id": "app1-backend" }
+  ],
+  "identityProviders": [
+    { "alias": "google", "displayName": "Google", "providerId": "google",
+      "config": { "clientId": "GOOGLE-LOGIN-CLIENT-ID" } },
+    { "alias": "microsoft", "displayName": "Microsoft", "providerId": "microsoft", "enabled": false,
+      "config": { "clientId": "MICROSOFT-LOGIN-CLIENT-ID", "tenantId": "common", "defaultScope": "openid email profile" } }
+  ]
+}

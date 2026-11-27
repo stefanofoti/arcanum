@@ -1,0 +1,31 @@
+Realm allow-test from the template, allowlist role app1-allowed
+  ok   realm allow-test created
+  ok   realm answers as its own issuer
+  ok   arcanum-sync token, scope kc-admin-api
+  ok   every caller token carries audience arcanum
+  ok   application clients carry audience and nonce mappers
+  ok   first-broker-login flow without linking, passkeys, 5-minute access tokens
+  ok   flow "allowlist gate": Deny access when the user lacks app1-allowed, which is no default role
+  ok   every identity provider runs "allowlist gate" after each login
+  ok   client app1-login: grant tokens carry app1-allowed when the user holds it
+  ok   client app1-login: JWT Authorization Grant only, no custom audience
+  ok   identity provider google: JWT Authorization Grant, assertions at most 300 s old, its own client id as audience
+  ok   client app1-user-state reads users and cannot create them
+realm allow-test ready
+Web login through the broker
+  first login, no role: denied                                       ok: HTTP 401: Accesso negato
+    the first-broker-login flow created the user, enabled and linked ok: true true
+    no Keycloak session for the user                                 ok: 0
+  second login, no role: denied                                      ok: HTTP 401: Accesso negato
+Native sign-in (JWT Authorization Grant) and refresh, no role
+  grant: Keycloak runs no flow, 200; the token lacks the role        ok: 200, role in token: false
+  app1-user-state reads the user's realm roles                       ok: 200, holds role: false
+Role app1-allowed given
+  web login: reaches the application                                 ok: code
+  grant: the token carries the role                                  ok: 200, role in token: true
+  app1-user-state reads the role                                     ok: 200, holds role: true
+Role taken away, then the user disabled
+  web login: denied again                                            ok: HTTP 401: Accesso negato
+  grant, disabled user: refused                                      ok: 400 User is not enabled
+
+all checks passed

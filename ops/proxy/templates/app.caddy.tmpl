@@ -1,0 +1,27 @@
+# Application @APP@ of instance @INSTANCE@: browser sessions through oauth2-proxy;
+# bearer clients as BEARER says (backend: straight to the backend; proxy: through
+# oauth2-proxy too). Rendered by ops/proxy/render.sh.
+@APP_HOST@ {
+@TLS_LINE@
+	# oauth2-proxy endpoints: sign-in, callback, sign-out.
+	handle /oauth2/* {
+		reverse_proxy @PROXY_SERVICE@:4180
+	}
+
+@CADDY_PUBLIC@@CADDY_BEARER@
+	# Browser: cookie session checked by oauth2-proxy, which answers with the
+	# Keycloak access token in Authorization; a header of the same name sent by the
+	# client does not get through (V2).
+	handle {
+		forward_auth @PROXY_SERVICE@:4180 {
+			uri /oauth2/auth
+			copy_headers Authorization
+
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				redir * /oauth2/sign_in?rd={scheme}://{host}{uri} 302
+			}
+		}
+		reverse_proxy @BACKEND@
+	}
+}

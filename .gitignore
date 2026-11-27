@@ -1,0 +1,15 @@
+# Client ids and secrets kept next to the repository for local runs: never committed
+secrets.txt
+
+# Rendered by prototype/scripts/init.sh from ops/realm and prototype/keycloak/realm-values
+prototype/keycloak/realms/
+
+# Cargo build output
+modules/jwt/rust/target/
+prototype/oauth2-proxy/
+prototype/oauth2-proxy.d/
+prototype/caddy/apps.d/
+ci/out/
+
+# Per-integration notes, kept locally
+docs/integrations/

@@ -1,0 +1,87 @@
+# Prometheus alert rules for one Arcanum (WP 2.10, design OP4 and section 9.10).
+# One Arcanum per instance, so one scrape job per instance; the `instance` label
+# names it. Scrape job this file expects:
+#   arcanum   server.metrics_listen of the instance (":9090"), /metrics, on the
+#             instance's internal network; the page holds counts and states and
+#             no token, user or e-mail address.
+# Counters restart from zero with the process; the rules use rates and increases.
+# Not run in the prototype (no Prometheus there): checked for syntax in CI.
+groups:
+  - name: arcanum
+    rules:
+      - alert: ArcanumDown
+        expr: up{job="arcanum"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "The Arcanum of this instance does not answer its metrics port: no token is released here." }
+
+      # OP4: any 429 in production is looked at. A limit that is reached in
+      # normal operation is a limit set too low, or a caller that misbehaves.
+      - alert: ArcanumRateLimited
+        expr: sum by (instance, limit, caller) (increase(arcanum_rate_limited_total[5m])) > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "Arcanum answered 429 ({{ $labels.limit }}, caller {{ $labels.caller }}). Look for a loop in the caller before raising the limit." }
+
+      # OP4: against a weekly baseline. A caller that releases tokens at more
+      # than four times its own weekly average, and more than one per second,
+      # is compromised or in a loop.
+      - alert: ArcanumReleaseVolumeAnomaly
+        expr: |
+          sum by (instance, caller) (rate(arcanum_token_releases_total{outcome="success"}[5m])) > 1
+          and
+          sum by (instance, caller) (rate(arcanum_token_releases_total{outcome="success"}[5m]))
+            > 4 * avg_over_time(sum by (instance, caller) (rate(arcanum_token_releases_total{outcome="success"}[5m]))[7d:5m])
+        for: 10m
+        labels: { severity: page }
+        annotations: { summary: "Caller {{ $labels.caller }} releases tokens at more than four times its weekly average." }
+
+      - alert: ArcanumRefusalsRising
+        expr: |
+          sum by (instance, caller) (rate(arcanum_token_releases_total{outcome!="success"}[15m])) > 0.2
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "Caller {{ $labels.caller }} is refused tokens more than once every five seconds: look at the outcome label." }
+
+      # Design 4.3a: the one-minute Keycloak check has not completed for 5 minutes.
+      - alert: ArcanumKeycloakSyncStalled
+        expr: arcanum_keycloak_sync_age_seconds > 300
+        for: 0m
+        labels: { severity: page }
+        annotations: { summary: "The Keycloak user-state check of this instance has not completed for 5 minutes: a disabled user keeps their access (R4)." }
+
+      # A rejected client or a misconfigured provider is a configuration error,
+      # never the user (V14). The user's own revocations are `reauth`.
+      - alert: ArcanumProviderClientErrors
+        expr: sum by (instance, code) (increase(arcanum_provider_refresh_total{outcome="client_error"}[15m])) > 0
+        for: 0m
+        labels: { severity: page }
+        annotations: { summary: "The provider rejects Arcanum's client ({{ $labels.code }}): a client secret was rotated or removed." }
+
+      - alert: ArcanumProviderUnavailable
+        expr: sum by (instance) (increase(arcanum_provider_refresh_total{outcome="unavailable"}[10m])) > 5
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Refreshes at the provider fail repeatedly. Connections stay active; jobs wait." }
+
+      - alert: ArcanumProviderCallsQueued
+        expr: arcanum_provider_calls_in_flight > 0.9 * 32
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Calls to the provider sit at the concurrency limit: a slow provider, or a limit set too low." }
+
+      # The rows per master-key version show a rotation; two versions in use
+      # for more than a day means the re-wrap does not finish (section 4.7).
+      # Section 4.8: a pause is deliberate and meant to be short (a restore, a
+      # compromised caller, a key rotation). One that lasts is forgotten.
+      - alert: ArcanumReleasePaused
+        expr: arcanum_release_paused > 0
+        for: 2h
+        labels: { severity: warn }
+        annotations: { summary: "Token release has been paused for {{ $labels.scope }} for two hours: `arcanum admin release status` says who and why." }
+
+      - alert: ArcanumRewrapNotFinishing
+        expr: count by (instance) (arcanum_rows_per_master_key_version > 0) > 1
+        for: 24h
+        labels: { severity: warn }
+        annotations: { summary: "Rows are held under two master-key versions for a day: the re-wrap does not finish (a version is missing?)." }

@@ -1,0 +1,37 @@
+# oauth2-proxy alpha configuration for application @APP@ of instance @INSTANCE@.
+# Rendered by ops/proxy/render.sh from ops/proxy/templates; do not edit by hand.
+# Runs in forward-auth mode: Caddy asks /oauth2/auth on every browser request,
+# and the answer carries the Keycloak access token in Authorization.
+server:
+  bindAddress: "0.0.0.0:4180"
+
+upstreamConfig:
+  upstreams:
+    - id: forward-auth
+      path: /
+      static: true
+      staticCode: 202
+
+providers:
+  - id: keycloak
+    provider: keycloak-oidc
+    clientID: @APP@
+    clientSecretFile: /run/secrets/@CLIENT_SECRET_NAME@
+    code_challenge_method: S256
+    # With OFFLINE_ACCESS=true also offline_access: the refresh token outlives the realm's SSO session.
+    scope: "@SCOPE@"
+    # Sign-out also ends the Keycloak session. V6: oauth2-proxy has no back-channel
+    # logout receiver, so logout propagates in this direction only (decision 47).
+    backendLogoutURL: "@ISSUER@/protocol/openid-connect/logout?id_token_hint={id_token}"
+    oidcConfig:
+      issuerURL: @ISSUER@
+      emailClaim: email
+      userIDClaim: sub
+      audienceClaims: [aud]
+
+injectRequestHeaders: []
+injectResponseHeaders:
+  - name: Authorization
+    values:
+      - claim: access_token
+        prefix: "Bearer "

@@ -1,0 +1,25 @@
+# Non-alpha options of oauth2-proxy for application @APP@ of instance @INSTANCE@.
+# Rendered by ops/proxy/render.sh from ops/proxy/templates; do not edit by hand.
+reverse_proxy = true
+email_domains = ["*"]
+skip_provider_button = true
+
+# Section 7.2: host-only __Host- cookie, SameSite=Lax, one hostname per application.
+cookie_name = "__Host-@APP@"
+cookie_secure = true
+cookie_samesite = "lax"
+cookie_httponly = true
+cookie_refresh = "@COOKIE_REFRESH@"
+cookie_expire = "@COOKIE_EXPIRE@"
+# As long as Keycloak's login page (accessCodeLifespanLogin, 30 minutes by default): with oauth2-proxy's 15-minute
+# default, a sign-in finished between minute 15 and 30 reached the callback with no CSRF cookie and got 403.
+cookie_csrf_expire = "30m"
+
+session_store_type = "redis"
+redis_connection_url = "@REDIS_URL@"
+
+redirect_url = "https://@APP_HOST@/oauth2/callback"
+whitelist_domains = ["@APP_HOST@"]
+@OAUTH2_BEARER@
+# The cookie secret is passed through the environment, never from a file (decision 48:
+# a secret file breaks sessions in v7.12.0).

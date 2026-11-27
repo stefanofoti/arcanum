@@ -1,0 +1,44 @@
+Render and start nginx
+  ok   nginx accepts the rendered files (nginx: configuration file /etc/nginx/nginx.conf test is successful)
+T1, T2: no session
+  ok   forged identity headers, no cookie, no JWT: sign-in redirect (302 https://app1-arcanum-test.example.test/oauth2/sign_in?rd=https://app1-arcanum-test.example.test/api/whoami)
+  ok   fake bearer: straight to the backend, which refuses it (401)
+  ok   fake bearer in lower case: the same (401)
+  ok   the session check is not reachable from outside (404)
+V1: sign-in through nginx, oauth2-proxy and Keycloak
+  ok   Keycloak sends the browser back to the callback on nginx
+  ok   session cookie __Host-app1 set through nginx
+  ok   backend verified the forwarded JWT: aud app1-api, azp app1 ({"aud":"app1-api","azp":"app1"})
+V2, T4: client headers on the session path
+  ok   cookie + 'Authorization: Basic Zm9yZ2Vk': backend sees alice's verified JWT
+  ok   cookie + 'X-Forwarded-User: mallory': backend sees alice's verified JWT
+  ok   cookie + 'X-Auth-Request-Access-Token: forged': backend sees alice's verified JWT
+  ok   cookie + two Authorization headers (Basic Zm9yZ2Vk|Basic second): refused by nginx (400)
+  ok   cookie + two Authorization headers (Bearer forged|Basic second): refused by nginx (400)
+  ok   cookie + two Authorization headers (Basic second|Bearer forged): refused by nginx (400)
+  ok   one Authorization reaches the backend, the Keycloak one ({"present":true,"scheme":"Bearer","length":1201})
+  ok   cookie + a fake bearer: the bearer path, refused by the backend (401)
+Sign-out
+  ok   after /oauth2/sign_out the cookie no longer works (302)
+T19: the Arcanum callback host
+  ok   GET /v1/oauth/callback reaches Arcanum (400, not 404 or 502)
+  ok   POST /v1/oauth/callback: 404 (404)
+  ok   GET /healthz: 404 (404)
+  ok   GET /readyz: 404 (404)
+  ok   POST /v1/tokens: 404 (404)
+  ok   GET /v1/events: 404 (404)
+  ok   GET /metrics: 404 (404)
+E4, E1 with nginx as the edge: customer-acme
+  ok   decommission (Caddy)
+  ok   onboard with nginx as the edge
+  ok   the nginx route file exists
+  ok   callback of customer-acme through nginx: 400 from Arcanum (400)
+  ok   and not through Caddy (200)
+  ok   /readyz through nginx: 404 (404)
+  ok   onboarding again is refused
+  ok   decommission (nginx)
+  ok   route removed from nginx: the default server answers (404)
+  ok   back on Caddy: onboard
+  ok   callback of customer-acme through Caddy again (400)
+
+nginx edge checks: all passed

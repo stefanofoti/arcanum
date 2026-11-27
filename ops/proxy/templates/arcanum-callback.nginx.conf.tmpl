@@ -1,0 +1,29 @@
+# OAuth callback of the Arcanum of instance @INSTANCE@ for nginx (design R24, T19):
+# only GET /v1/oauth/callback reaches Arcanum; every other path and method answers
+# 404, health checks included. The caller API is never routed. The nginx
+# counterpart of the Caddy snippet arcanum_callback; rendered by
+# ops/proxy/render.sh with EDGE=nginx and ARCANUM_HOST set.
+server {
+	listen 443 ssl;
+	http2 on;
+	server_name @ARCANUM_HOST@;
+	include @NGINX_TLS_INCLUDE@;
+
+	# Docker's DNS, asked at request time: with a fixed upstream nginx resolves
+	# the service once at start-up and does not start at all while Arcanum is down,
+	# which takes the whole site of the host project with it.
+	resolver 127.0.0.11 valid=10s ipv6=off;
+	set $arcanum_upstream http://@ARCANUM_SERVICE@:8080;
+
+	location = /v1/oauth/callback {
+		if ($request_method != GET) { return 404; }
+		proxy_pass $arcanum_upstream;
+		proxy_set_header Host $host;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header X-Forwarded-For $remote_addr;
+	}
+
+	location / {
+		return 404;
+	}
+}

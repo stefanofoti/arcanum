@@ -1,0 +1,65 @@
+# Application @APP@ of instance @INSTANCE@ for nginx: browser sessions through
+# oauth2-proxy (auth_request); bearer clients as BEARER says (backend: straight to
+# the backend; proxy: through oauth2-proxy too). The nginx counterpart of
+# app.caddy.tmpl; rendered by ops/proxy/render.sh with EDGE=nginx.
+# Include it in the http context: include apps.d/*.conf;
+
+# Requests with a bearer token.
+map $http_authorization $bearer_@APP_VAR@ {
+	"~*^Bearer "	1;
+	default		0;
+}
+
+server {
+	listen 443 ssl;
+	http2 on;
+	server_name @APP_HOST@;
+	include @NGINX_TLS_INCLUDE@;
+
+	# oauth2-proxy endpoints: sign-in, callback, sign-out.
+	location /oauth2/ {
+		proxy_pass http://@PROXY_SERVICE@:4180;
+		proxy_set_header Host $host;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header X-Forwarded-For $remote_addr;
+		proxy_set_header X-Real-IP $remote_addr;
+	}
+
+	# The session check, for auth_request only: never reachable from outside.
+	location = /oauth2/auth {
+		internal;
+		proxy_pass http://@PROXY_SERVICE@:4180;
+		proxy_pass_request_body off;
+		proxy_set_header Content-Length "";
+		proxy_set_header Host $host;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header X-Forwarded-Uri $request_uri;
+@NGINX_AUTH_HEADER@	}
+
+@NGINX_PUBLIC@	location / {
+@NGINX_BEARER_DISPATCH@
+		# Browser: cookie session checked by oauth2-proxy, which answers 202 with the
+		# Keycloak access token in Authorization. proxy_set_header replaces every
+		# Authorization header the client sent; when the answer has none, the backend
+		# receives none (V2).
+		auth_request /oauth2/auth;
+		auth_request_set $kc_authorization $upstream_http_authorization;
+		# A session refreshed by the check (cookie_refresh) comes back as Set-Cookie
+		# on the check's answer, which nginx does not pass on by itself.
+		auth_request_set $session_cookie $upstream_http_set_cookie;
+		add_header Set-Cookie $session_cookie;
+		error_page 401 = @sign_in;
+
+		proxy_pass http://@BACKEND@;
+		proxy_set_header Authorization $kc_authorization;
+		proxy_set_header Host $host;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header X-Forwarded-For $remote_addr;
+	}
+
+@NGINX_BEARER_LOCATION@	location @sign_in {
+		# A bearer client gets 401, never a redirect to the sign-in page.
+		if ($bearer_@APP_VAR@) { return 401; }
+		return 302 /oauth2/sign_in?rd=https://$host$request_uri;
+	}
+}

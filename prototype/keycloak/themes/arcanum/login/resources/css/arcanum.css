@@ -1,0 +1,161 @@
+/* Arcanum login theme. Design tokens first; everything below uses them.
+   Dark is the default (as in the design reference); light follows prefers-color-scheme. */
+:root {
+  --arc-bg: #0d1017;
+  --arc-card: #161b2b;
+  --arc-card-border: #252c42;
+  --arc-input-bg: #0f131d;
+  --arc-input-border: #262d44;
+  --arc-text: #f4f6fb;
+  --arc-muted: #7f89a1;
+  --arc-primary: #7c47e8;
+  --arc-primary-hover: #8d5cf0;
+  --arc-primary-text: #ffffff;
+  --arc-danger: #ff6b6b;
+  --arc-focus: #a07cf5;
+  --arc-radius: 12px;
+  --arc-font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+  /* PatternFly variables the inherited pages use */
+  --pf-v5-global--FontFamily--text: var(--arc-font);
+  --pf-v5-global--FontFamily--heading: var(--arc-font);
+  --pf-v5-global--primary-color--100: var(--arc-primary);
+  --pf-v5-global--primary-color--200: var(--arc-primary-hover);
+  --pf-v5-global--link--Color: var(--arc-focus);
+  --pf-v5-global--link--Color--hover: var(--arc-primary-hover);
+  --pf-v5-global--BackgroundColor--100: var(--arc-card);
+  --pf-v5-global--BackgroundColor--200: var(--arc-input-bg);
+  --pf-v5-global--Color--100: var(--arc-text);
+  --pf-v5-global--Color--200: var(--arc-muted);
+  --pf-v5-global--BorderColor--100: var(--arc-input-border);
+  --pf-v5-global--BorderColor--200: var(--arc-input-border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --arc-bg: #f3f5fa;
+    --arc-card: #ffffff;
+    --arc-card-border: #dde2ee;
+    --arc-input-bg: #f7f8fc;
+    --arc-input-border: #ccd3e3;
+    --arc-text: #141826;
+    --arc-muted: #5d667d;
+    --arc-focus: #6a35d6;
+  }
+}
+
+html, body#arcanum-bg {
+  min-height: 100%;
+  background: var(--arc-bg);
+  color: var(--arc-text);
+  font-family: var(--arc-font);
+}
+.login-pf body { background: var(--arc-bg); }
+
+/* Layout: brand on top, card below, centred. */
+.pf-v5-c-login { background: transparent; }
+.pf-v5-c-login__container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  grid-template-columns: none;
+  padding: 48px 16px 32px;
+  max-width: 560px;
+  margin: 0 auto;
+}
+.arc-brand { display: flex; flex-direction: column; align-items: center; gap: 24px; margin: 0 0 32px; padding: 0; }
+.arc-brand-logo { width: 96px; height: 96px; }
+#kc-header-wrapper.arc-brand-title {
+  font-size: clamp(1.75rem, 5vw, 2.25rem);
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+  line-height: 1.15;
+  color: var(--arc-text) !important;
+  text-align: center;
+}
+
+/* Card */
+.pf-v5-c-login__main {
+  width: 100%;
+  background: var(--arc-card);
+  border: 1px solid var(--arc-card-border);
+  border-radius: var(--arc-radius);
+  box-shadow: none;
+  padding: 8px 8px 16px;
+}
+.pf-v5-c-login__main-header { border-top: 0; padding-block: 24px 0; }
+.pf-v5-c-login__main-header .pf-v5-c-title,
+#kc-page-title { font-size: 1.25rem; font-weight: 700; color: var(--arc-text); }
+.pf-v5-c-login__main-body { padding-block: 8px 16px; }
+.arc-lede { margin: 0 0 24px; color: var(--arc-muted); font-size: 1rem; }
+.arc-hint { margin: 16px 0 0; text-align: center; color: var(--arc-muted); font-size: .875rem; line-height: 1.45; }
+
+/* Language chip, top right of the page */
+.pf-v5-c-login__main-header-utilities {
+  position: fixed; top: 0; right: 16px; z-index: 10; margin: 0;
+}
+.pf-v5-c-login__main-header-utilities .pf-v5-c-form-control {
+  min-width: 56px; border-radius: 0 0 10px 10px; background: var(--arc-card);
+  border: 1px solid var(--arc-card-border); border-top: 0; font-weight: 700; font-size: .8125rem;
+}
+
+/* Buttons */
+.pf-v5-c-button { border-radius: 10px; font-weight: 600; min-height: 44px; font-family: var(--arc-font); }
+.pf-v5-c-button.pf-m-primary {
+  background: var(--arc-primary); color: var(--arc-primary-text); border: 0;
+}
+.pf-v5-c-button.pf-m-primary:hover, .pf-v5-c-button.pf-m-primary:focus { background: var(--arc-primary-hover); }
+.pf-v5-c-button.pf-m-secondary, .pf-v5-c-button.pf-m-tertiary {
+  background: transparent; color: var(--arc-text); border: 1px solid var(--arc-input-border);
+}
+.pf-v5-c-button.pf-m-secondary:hover, .pf-v5-c-button.pf-m-tertiary:hover { border-color: var(--arc-focus); }
+.pf-v5-c-button::after { display: none; }
+.arc-social-button { display: flex; align-items: center; justify-content: center; text-decoration: none; }
+.arc-social-button:hover { text-decoration: none; }
+
+/* Fields */
+.pf-v5-c-form-control {
+  background: var(--arc-input-bg); border: 1px solid var(--arc-input-border);
+  border-radius: 10px; color: var(--arc-text); --pf-v5-c-form-control--BorderColor: var(--arc-input-border);
+}
+.pf-v5-c-form-control::before, .pf-v5-c-form-control::after { display: none; }
+.pf-v5-c-form-control input { color: var(--arc-text); min-height: 44px; padding-inline: 14px; }
+.pf-v5-c-form-control input::placeholder { color: var(--arc-muted); }
+.pf-v5-c-form-control:focus-within { border-color: var(--arc-focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--arc-focus) 30%, transparent); }
+.pf-v5-c-form-control.pf-m-error, .pf-v5-c-form-control.pf-m-error:focus-within { border-color: var(--arc-danger); }
+.pf-v5-c-form__label-text { color: var(--arc-text); font-weight: 600; font-size: .875rem; }
+.pf-v5-c-form__helper-text, .pf-v5-c-helper-text__item-text { color: var(--arc-muted); }
+.pf-v5-c-helper-text__item-text.pf-m-error { color: var(--arc-danger); }
+a { color: var(--arc-focus); }
+
+/* Divider: a line with the label centred, uppercase and muted. */
+.kc-login-divider { display: flex; align-items: center; gap: 12px; margin: 20px 0; }
+.kc-login-divider::before, .kc-login-divider::after { content: ""; flex: 1; height: 1px; background: var(--arc-card-border); }
+.kc-login-divider span { color: var(--arc-muted); font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; }
+
+/* Alerts */
+.pf-v5-c-alert { background: var(--arc-input-bg); border: 1px solid var(--arc-card-border); border-radius: 10px; color: var(--arc-text); }
+.pf-v5-c-alert.pf-m-danger { border-color: var(--arc-danger); }
+
+/* Footer band (register link), select-authenticator list, passkeys list */
+.pf-v5-c-login__main-footer-band { background: transparent; border-top: 1px solid var(--arc-card-border); color: var(--arc-muted); }
+.pf-v5-c-data-list { background: transparent; border-color: var(--arc-card-border); }
+.pf-v5-c-data-list__item { background: var(--arc-input-bg); border-color: var(--arc-card-border); color: var(--arc-text); }
+
+/* Narrow screens */
+@media (max-width: 480px) {
+  .pf-v5-c-login__container { padding-top: 40px; }
+  .pf-v5-c-login__main { padding: 4px 0 12px; }
+}
+
+/* Password visibility toggle and language select follow the card colours. */
+.pf-v5-c-button.pf-m-control {
+  background: var(--arc-input-bg); color: var(--arc-muted); border: 1px solid var(--arc-input-border); border-radius: 10px; margin-left: 8px;
+}
+.pf-v5-c-button.pf-m-control:hover { color: var(--arc-text); border-color: var(--arc-focus); }
+.pf-v5-c-input-group { align-items: stretch; }
+#login-select-toggle { background: transparent; color: var(--arc-text); }
+.kc-login-divider span { white-space: nowrap; }
+#kc-form-login .pf-v5-c-form__actions { margin-bottom: 0; }
+.pf-v5-c-form__actions + .pf-v5-c-button, #kc-form-login + * { margin-top: 12px; }

@@ -1,0 +1,85 @@
+# Arcanum configuration template of the Phase 0 prototype (design section 4.5,
+# R27), on the provider mock. One template for every instance: each ${...}
+# is replaced when Arcanum loads the file, from the instance's values file
+# (values/<instance>.env, written by scripts/init.sh; compose.yaml passes it
+# with env_file). An unset name stops the service. Secrets are never values:
+# compose.yaml mounts each instance's own secrets under the same
+# /run/secrets names, so the paths below are the same in every instance.
+#
+# With PROTO_PROVIDER=google the Arcanum of shared-instance loads
+# template.google.yaml instead: keep the two files identical apart from the
+# oauth client google-app1.
+server:
+  public_url: https://arcanum${INSTANCE_HOST_SUFFIX}  # callback only, through Caddy (R26)
+  public_listen: ":8080"
+  callers_listen: ":8443"                             # internal network only, never published (R24)
+  metrics_listen: ":9090"                             # counts and states for Prometheus, internal network only (section 9.10)
+
+database:
+  url: postgres://${ARCANUM_DB_ROLE}@postgres:5432/${ARCANUM_DB_NAME}?sslmode=disable
+  password_file: /run/secrets/arcanum_db_password
+  max_conns: 10
+
+issuer: ${KEYCLOAK_ISSUER}                            # the realm of this instance, the only issuer trusted (R25)
+keycloak_admin_url: ${KEYCLOAK_ADMIN_URL}                  # admin API on the console listener, not the public host
+keycloak_sync_client_secret_file: /run/secrets/kc_arcanum_sync   # section 4.3a
+
+oauth_clients:
+  # The provider mock stands in for Google: one client per application and
+  # per instance (decision 41). template.google.yaml drops `endpoints` for
+  # google-app1, which is then the Arcanum client at Google.
+  - id: google-app1
+    provider: google
+    client_id: ${GOOGLE_APP1_CLIENT_ID}
+    client_secret_file: /run/secrets/google_app1
+    endpoints:
+      authorize: ${PROVIDER_MOCK_URL}/o/oauth2/v2/auth   # browser
+      token: http://provider-mock:8090/token              # Arcanum, inside the network
+      revoke: http://provider-mock:8090/revoke
+  - id: google-app2
+    provider: google
+    client_id: ${GOOGLE_APP2_CLIENT_ID}
+    client_secret_file: /run/secrets/google_app2
+    endpoints:
+      authorize: ${PROVIDER_MOCK_URL}/o/oauth2/v2/auth
+      token: http://provider-mock:8090/token
+      revoke: http://provider-mock:8090/revoke
+
+integrations:
+  - id: drive-file
+    oauth_client: google-app1
+    scopes: [https://www.googleapis.com/auth/drive.file]
+    owner_types: [user]
+  - id: app2-appdata
+    oauth_client: google-app2
+    scopes: [https://www.googleapis.com/auth/drive.appdata]
+    owner_types: [user]
+
+callers:
+  - id: app1-backend            # Keycloak client with a service account, same id in every realm
+    integrations: [drive-file]
+    user_token_audiences: [app1-api]
+    may_delegate_to: [app1-ingest]
+    may_revoke: true
+    return_urls: [https://app1${INSTANCE_HOST_SUFFIX}/connections/result]
+  - id: app1-ingest             # job: no user present, so no return URL
+    integrations: [drive-file]
+    requires_delegation: true
+  - id: app2-backend
+    integrations: [app2-appdata]
+    user_token_audiences: [app2-api]
+    return_urls: [https://app2${INSTANCE_HOST_SUFFIX}/connections/result]
+
+keys:                           # versions are per instance, set in its values file (decision 42, R6)
+  active_master_key: ${ACTIVE_MASTER_KEY}
+  master_key_versions: [${MASTER_KEY_VERSIONS}]
+  master_key_file: /run/secrets/arcanum_master_v{version}
+
+# Section 4.3a values are 1m and 1h; shortened so scripts/e2e-arcanum.sh
+# can show disable, enable and delete within seconds.
+keycloak_sync:
+  disabled_interval: 5s
+  full_interval: 30s
+
+suspension_max_days: 30
+audit_retention_days: 400
