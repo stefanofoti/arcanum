@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "JWT validation for backends behind Arcanum's Keycloak realm (JWKS cache, iss, aud, exp). Same behaviour as the npm package @arcanum/jwt."
-license = "UNLICENSED"
+license = "Apache-2.0"
 publish = false
 
 [features]

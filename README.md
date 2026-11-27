@@ -104,3 +104,7 @@ The service, its API, the operations scripts and drills, and CI (T1–T19 plus a
 ## Secrets
 
 Secrets live in files on the machine that uses them, never in chat or in the repository. Arcanum configuration only names secret files (`*_file`), never holds values. `secrets.txt` at the root is git-ignored.
+
+## License
+
+[Apache License 2.0](LICENSE).
