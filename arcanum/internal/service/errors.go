@@ -44,6 +44,9 @@ var catalogue = map[string]struct {
 	"provider_error":            {502, "Provider error"},
 	"provider_unavailable":      {503, "Provider unavailable"},
 	"release_paused":            {503, "Release paused"},
+	// The connection or consent names an OAuth client that is not in the
+	// configuration (renamed or removed): an operator must act.
+	"oauth_client_not_configured": {503, "OAuth client not configured"},
 }
 
 // Err returns the error for a code of the catalogue.
@@ -62,6 +65,19 @@ func (e *Error) With(k string, v any) *Error {
 	}
 	e.Extra[k] = v
 	return e
+}
+
+// clone returns a copy that can be changed without changing e: an error a
+// shared refresh returns reaches every waiter.
+func (e *Error) clone() *Error {
+	c := *e
+	if e.Extra != nil {
+		c.Extra = make(map[string]any, len(e.Extra))
+		for k, v := range e.Extra {
+			c.Extra[k] = v
+		}
+	}
+	return &c
 }
 
 // Invalid is invalid_request with a detail.

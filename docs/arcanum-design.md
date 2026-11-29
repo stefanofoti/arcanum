@@ -4,11 +4,11 @@
 
 | | |
 | --- | --- |
-| Status | Version 1.8, 18 November 2026. Approved |
+| Status | Version 1.8, 18 November 2026. Approved. R37 (29 November 2026) proposed |
 | Product to build | **Arcanum**, the connections service |
 | Companion documents | `phase0-verification.md`: Phase 0 evidence and go/no-go. `next-steps.md`: open work and owner decisions |
 
-Revision numbers (R1–R36), decision numbers (section 8.1), open points (OP) and verifications (V) are stable identifiers, also used in the code and in `../prototype` and `../ops`. Appendix 10.4 gives each revision and its reason. Earlier versions of this document are in the git history.
+Revision numbers (R1–R37), decision numbers (section 8.1), open points (OP) and verifications (V) are stable identifiers, also used in the code and in `../prototype` and `../ops`. Appendix 10.4 gives each revision and its reason. Earlier versions of this document are in the git history.
 
 ---
 
@@ -231,7 +231,7 @@ The allowed owner type is a property of the integration, in configuration.
 | --- | --- | --- | --- |
 | `active` | Refresh works | Connection or re-authorization completed | Refresh rejected; owner disabled; revocation |
 | `needs_reauth` | The provider rejected the refresh: new consent needed | `invalid_grant` or similar (R11: no second attempt) | Re-authorization with the same external account; owner disabled; revocation |
-| `suspended` | The user who owns the connection is disabled in Keycloak. No token is released, to the user or to delegated callers. Tokens are kept, so re-enabling the user needs no new consent | User disabled in Keycloak (R4) | User re-enabled: back to the state held before suspension; user deleted, or suspended longer than `suspension_max_days`: revoked |
+| `suspended` | The user who owns the connection is disabled in Keycloak, or the connection's OAuth client is no longer in the configuration (R37). No token is released, to the user or to delegated callers. Tokens are kept, so re-enabling the user, or putting the client id back, needs no new consent | User disabled in Keycloak (R4); a refresh of a connection whose OAuth client is not configured (`last_error` `oauth_client_not_configured`) | User re-enabled, or the client configured again: back to the state held before suspension, at the next Keycloak check; user deleted, or suspended longer than `suspension_max_days`: revoked |
 | `revoked` | Closed by the owner, by a caller with `may_revoke`, by offboarding, by user deletion in Keycloak, by a suspension longer than `suspension_max_days`, or by an operator (`connections revoke`, section 4.8) | Revocation | Final. Not stored: the connection row is deleted with its encrypted data and delegations, in the transaction that records `connection.revoked` (R31). Only the event (7 days) and the audit rows remain |
 
 ```mermaid
@@ -239,9 +239,9 @@ stateDiagram-v2
   [*] --> active: consent completed
   active --> needs_reauth: refresh rejected
   needs_reauth --> active: re-authorized, same external account
-  active --> suspended: owner disabled in Keycloak
+  active --> suspended: owner disabled in Keycloak, or OAuth client not configured
   needs_reauth --> suspended: owner disabled in Keycloak
-  suspended --> active: owner re-enabled
+  suspended --> active: owner re-enabled, or OAuth client configured again
   suspended --> needs_reauth: owner re-enabled, was needs_reauth
   active --> revoked: revoke
   needs_reauth --> revoked: revoke
@@ -252,6 +252,15 @@ stateDiagram-v2
 The stored states are `active`, `needs_reauth` and `suspended`; the API never returns `revoked` as a status, except in the payload of the `connection.revoked` event. A new consent after a revocation creates a new connection with a new id.
 
 `suspended` applies to user-owned connections only. Tenant-owned connections do not depend on the person who created them (section 4.2). The keep-alive refresh (section 5.4) skips suspended connections; Google invalidates refresh tokens unused for six months, so `suspension_max_days` (default 30) must stay well below that.
+
+**OAuth client not configured (R37).** A connection row names its OAuth client id, and its data key is bound to that id (section 4.7), so a row cannot be moved to another id. When the configuration no longer defines the id (the integrating application renamed or removed its client), Arcanum has no adapter for the row: no refresh, no code exchange, no revocation at the provider. Then:
+
+- At start-up Arcanum logs one warning per such client id with the number of its connections, and the gauge `arcanum_connections_unknown_client{oauth_client}` counts them while they exist.
+- The first refresh of such a connection (keep-alive or request) suspends it under its lease, with `last_error` `oauth_client_not_configured`, and records `connection.suspended` with that reason and an audit row (actor `arcanum:config`). The keep-alive then skips it. Requests that reach it answer `503 oauth_client_not_configured`, not `owner_suspended`.
+- The Keycloak check does not restore it while the client is missing. Once the client id is configured again, the next check restores it to its previous state, with `connection.restored` and reason `oauth_client_configured`.
+- A revocation deletes it without a provider call; the audit outcome is `provider_revoke_skipped`.
+
+No caller sees these events while the client is missing, since visibility follows the callers' integrations (R8): the operator learns of it from the warning and the gauge, and the integrating application from `connection_required` on its new client id.
 
 ### 4.3a Following user state in Keycloak (R4, R22)
 
@@ -872,7 +881,7 @@ sequenceDiagram
 4. **Revocation on the provider side:** the user removes access from their Google account page. The service finds out at the next refresh and follows flow 5.5.
 5. **Revocation by an operator:** `arcanum admin connections revoke <id>` (section 4.8), with the same effect as point 1 and `reason: admin` in the event.
 
-**If the provider cannot be reached** during a revocation, the connection is deleted all the same, because Arcanum can no longer use it, and the audit row says `provider_revoke_failed` so the grant can be removed at the provider later. A provider answer meaning "already revoked" (`invalid_token` at Google) counts as success. No retry queue is built in version 1.
+**If the provider cannot be reached** during a revocation, the connection is deleted all the same, because Arcanum can no longer use it, and the audit row says `provider_revoke_failed` so the grant can be removed at the provider later. If the connection's OAuth client is not configured (R37), no provider call is possible: the connection is deleted and the audit row says `provider_revoke_skipped`. A provider answer meaning "already revoked" (`invalid_token` at Google) counts as success. No retry queue is built in version 1.
 
 ```mermaid
 sequenceDiagram
@@ -1321,6 +1330,7 @@ Every error is an `application/problem+json` document with a stable `code` field
 | 502 | `provider_error` | The provider answered with an error not related to the user, for example `invalid_client`, or a code exchange returned no refresh token or no ID token | Alert to the team; no user notification |
 | 503 | `provider_unavailable` | Provider unreachable, timeout, 5xx | Retries with backoff; the connection stays `active` |
 | 503 | `release_paused` | An operator has paused token release, for the whole instance or for the caller (section 4.8) | As `provider_unavailable`: retries with backoff; no user notification |
+| 503 | `oauth_client_not_configured` | The connection, or the consent being completed, names an OAuth client that is not in Arcanum's configuration (R37); the connection is `suspended` | Alert to the team: an operator puts the client id back or revokes the connection; no user notification |
 
 How the service maps provider responses at refresh time:
 
@@ -1860,7 +1870,7 @@ A work package is done when: code is merged with review; its acceptance criterio
 
 ### 10.4 Revisions and their reasons
 
-Each revision is identified by its number in the text, the code and the other documents. Status: R1–R36 approved (version 1.8). Withdrawn revisions are listed so that old references resolve.
+Each revision is identified by its number in the text, the code and the other documents. Status: R1–R36 approved (version 1.8); R37 proposed, awaiting approval. Withdrawn revisions are listed so that old references resolve.
 
 **Review of version 1.0 (version 1.1, 13 November 2026)**
 
@@ -1918,6 +1928,10 @@ Each revision is identified by its number in the text, the code and the other do
 
 - **R35. Native apps with a platform sign-in** (3.2, 5.8, 7, 9.6, 9.8, decision 54, V16). The first consumer's Android app keeps Google's native sign-in; its owner rejected a browser login. The JWT Authorization Grant keeps Keycloak as the judge of who signs in (linked, enabled, no required action) without a browser, but it issues no refresh token and holds no session, and a background sync cannot obtain a fresh Google ID token without an Activity. The backend therefore keeps its own session, as it does for API tokens (WP 3.6), and asks Keycloak about the user at every refresh. Rejected: Keycloak tokens straight from the app (the grant needs a confidential client); the grant at every refresh (no Activity in the background); the legacy token exchange V1 (preview and deprecated); Standard Token Exchange V2 after the grant (refused, V16); creating or linking users from the backend (`manage-users`); a custom audience (it accepts the tokens of another client); a second trusted issuer in the JWT middleware (it would widen boundary 1 for every backend).
 - **R36. Allowlist** (5.8, 7, 9.8, decision 55, T23, T24). The first consumer's owner wants only chosen users to sign in. The realm already refuses self-registration, but the first federated login of any Google account creates a user. A realm role checked by the post-login flow of every identity provider is the smallest gate that the realm template can declare, and the role is given in Keycloak like any other. The prototype showed two things the template had to handle: a post-login flow whose only step is a skipped conditional sub-flow fails the login, so "Allow access" follows it; and the JWT Authorization Grant runs no flow, so it accepts a user without the role, and the native backend must check it. Rejected: see decision 55.
+
+**Unknown OAuth client (29 November 2026)**
+
+- **R37. A connection whose OAuth client is not configured is suspended** (4.3, 6.7). An integrating application renamed its client id; the rows of the old id stayed, the adapter lookup returned nothing, and the keep-alive stopped the process at every start. `suspended` was chosen over `needs_reauth`: the user cannot fix it, a new consent would create a second connection on the new id, and the tokens must be kept so that putting the client id back restores the connection with no consent. `suspended` already means "kept, not used, an outside change brings it back"; the reason is in `last_error` and the event, and the answer is its own code, so an integrator does not mistake it for a disabled owner. The rows cannot be renamed to the new id: their data keys are bound to the old one. Every adapter lookup returns this error instead of a nil adapter, and a panic in a refresh, in the keep-alive or in a step of the service loop is logged with the connection and does not stop the instance. Rejected: leaving such connections `active` and skipping them in the keep-alive (the state would not say why nothing works); deleting them at start-up (a typo in the configuration would revoke every connection of a client).
 
 ### 10.5 Build or buy
 

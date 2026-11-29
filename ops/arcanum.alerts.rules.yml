@@ -58,6 +58,15 @@ groups:
         labels: { severity: page }
         annotations: { summary: "The provider rejects Arcanum's client ({{ $labels.code }}): a client secret was rotated or removed." }
 
+      # Design R37: connections name an OAuth client id the configuration no
+      # longer defines (a client renamed or removed). They are suspended and
+      # cannot be refreshed or revoked at the provider.
+      - alert: ArcanumConnectionsUnknownClient
+        expr: arcanum_connections_unknown_client > 0
+        for: 0m
+        labels: { severity: warn }
+        annotations: { summary: "{{ $value }} connections use OAuth client {{ $labels.oauth_client }}, which is not configured: put it back in oauth_clients until they are reconnected, or revoke them." }
+
       - alert: ArcanumProviderUnavailable
         expr: sum by (instance) (increase(arcanum_provider_refresh_total{outcome="unavailable"}[10m])) > 5
         for: 10m

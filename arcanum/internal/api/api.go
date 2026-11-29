@@ -9,11 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,7 +60,35 @@ func (r *router) HandleFunc(pattern string, f func(http.ResponseWriter, *http.Re
 }
 
 // Public is the handler of the public listener.
-func (a *API) Public() http.Handler { return a.publicRouter().ServeMux }
+func (a *API) Public() http.Handler {
+	return a.recovered(a.publicRouter().ServeMux, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(500)
+		_ = callbackPage.Execute(w, "Something went wrong.")
+	})
+}
+
+// recovered answers a panic of a handler with a 500 and logs it with the
+// path, instead of leaving net/http to drop the connection with no answer.
+// It is a last defence: a panic is a bug to fix. Headers are not logged:
+// they carry the tokens.
+func (a *API) recovered(next http.Handler, answer func(http.ResponseWriter, *http.Request)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			p := recover()
+			if p == nil {
+				return
+			}
+			if p == http.ErrAbortHandler {
+				panic(p)
+			}
+			a.log.Error("handler panicked", "method", r.Method, "path", r.URL.Path,
+				"panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			answer(w, r)
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
 
 func (a *API) publicRouter() *router {
 	mux := newRouter()
@@ -83,7 +113,11 @@ func (a *API) Routes() []string {
 }
 
 // Callers is the handler of the internal listener.
-func (a *API) Callers() http.Handler { return a.limited(a.callersRouter().ServeMux) }
+func (a *API) Callers() http.Handler {
+	return a.recovered(a.limited(a.callersRouter().ServeMux), func(w http.ResponseWriter, r *http.Request) {
+		a.writeError(w, r, errors.New("handler panicked"))
+	})
+}
 
 func (a *API) callersRouter() *router {
 	mux := newRouter()

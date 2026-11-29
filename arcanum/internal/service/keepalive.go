@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/stefanofoti/arcanum/arcanum/internal/store"
@@ -51,9 +53,20 @@ func (s *Service) KeepAliveRound(ctx context.Context) error {
 }
 
 func (s *Service) keepAliveOne(ctx context.Context, id string) {
+	// One row must never stop the instance: a panic outside the refresh is
+	// logged with the connection and the round goes on.
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("keep-alive panicked", "connection", id, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			s.keepAliveMu.Lock()
+			s.keepAliveTried[id] = time.Now()
+			s.keepAliveMu.Unlock()
+		}
+	}()
 	// One shared refresh per connection, as for a request (R5): the lease and
 	// the single-flight make a request that arrives meanwhile wait for this one.
-	_, err, _ := s.sf.Do(id, func() (any, error) {
+	_, err, _ := s.sf.Do(id, func() (v any, err error) {
+		defer s.recoverRefresh(id, &err)
 		wctx, cancel := context.WithTimeout(ctx, refreshWorkTimeout)
 		defer cancel()
 		// A minimum life no cached token has: the refresh is the point.

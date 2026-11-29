@@ -173,6 +173,12 @@ func (s *Service) initMetrics() {
 				}
 			}
 		}
+		if unknown, err := s.unknownClients(ctx); err == nil {
+			for id, n := range unknown {
+				out = append(out, metrics.Sample{Name: "arcanum_connections_unknown_client", Labels: []string{"oauth_client", id}, Value: float64(n),
+					Help: "Connections whose OAuth client id is not in the configuration: no refresh or provider revocation is possible"})
+			}
+		}
 		if ks, err := s.KeyStatus(ctx); err == nil {
 			for v, n := range ks {
 				out = append(out, metrics.Sample{Name: "arcanum_rows_per_master_key_version", Labels: []string{"version", itoa(v)}, Value: float64(n),

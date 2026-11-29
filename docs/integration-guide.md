@@ -63,6 +63,21 @@ How to cut callers:
 
 Give each process its own caller when it has a different job: limits, audit rows and release pauses are per caller. Check every change with `arcanum -check-config` before deploying it (`../ops/upgrade.sh` does it for a release).
 
+**Renaming or removing an OAuth client id.** The id in `oauth_clients` is stored in every connection, and each connection's encryption is bound to it: rows cannot be moved to a new id, and `-check-config` cannot see the rows. If you rename the id (or remove the client) while connections use it:
+
+- Your backend, asking on the new id, gets `409 connection_required` for every user: to Arcanum they have no connection there. Each user must connect again.
+- The old connections stay in the database. Arcanum logs a warning per unknown id at start-up with the number of its connections, exposes `arcanum_connections_unknown_client{oauth_client}` (alert `ArcanumConnectionsUnknownClient`), and suspends each one at its next refresh (`last_error` `oauth_client_not_configured`; design R37). Your backend sees none of their events: they belong to a client none of its integrations uses.
+- They cannot be revoked at the provider any more: a revocation deletes them with audit outcome `provider_revoke_skipped`, and the grant stays at the provider until the user removes it or it expires unused.
+
+To migrate without that, either keep the old id and change only the values behind it (the provider's client id and secret can change under the same Arcanum id), or:
+
+1. Add the new id as a second entry of `oauth_clients` and move your integrations to it; keep the old entry.
+2. Let users reconnect on the new id (your `409` handling does it), while the old connections keep working where something still asks for them.
+3. When the old id has no connection left that you need, revoke the rest: `DELETE /v1/connections/{id}` (while a caller still has an integration on the old id) or `arcanum admin connections revoke <id>`, which also revokes at the provider while the old client is configured.
+4. Remove the old entry. If connections still use it, the start-up warning and the gauge say how many.
+
+A suspended connection on an id you put back is restored at the next Keycloak check (within a minute), with `connection.restored` and reason `oauth_client_configured`.
+
 ### 2.3 Per instance
 
 The onboarding of an instance is scripted (`../ops/README.md`, E1): realm from the template (`../ops/realm/create.sh`), OAuth clients and callback host in the provider console (`../ops/providers.md`), then `../ops/onboard.sh`. The callback is `https://arcanum.<instance host>/v1/oauth/callback`; it is the only Arcanum path reachable from outside the instance.
@@ -197,6 +212,7 @@ The complete table is design section 6.7. What a backend serving a user does:
 | `403 caller_not_allowed`, `delegation_not_allowed`, `return_url_not_allowed`; `422 invalid_request` | `500`, and an alert | A configuration or code defect |
 | `429 rate_limited` | `503` with `Retry-After` | Retries later |
 | `503 provider_unavailable`, `release_paused` | `503` | "Service temporarily unavailable"; no retry loop in the browser |
+| `503 oauth_client_not_configured` | `503`, and an alert | The connection's OAuth client id is not in Arcanum's configuration (section 2.2): an operator must act |
 | `502 provider_error` | `502`, and an alert | A provider configuration error (for example a rotated client secret not deployed) |
 
 The `409` is the one answer the SPA must handle specially: it carries the URL that fixes the problem. Pass the `code` through unchanged, so the SPA can tell a first connection from a reconnection.
@@ -247,6 +263,7 @@ What a job does with each answer (WP 2.12):
 | `403 delegation_required` | Stops: no delegation, or no connection. Ask the owner the next time they are present |
 | `503 provider_unavailable`, `release_paused`, `429` | Retries with backoff (honour `Retry-After`) |
 | `502 provider_error` | Retries later and alerts |
+| `503 oauth_client_not_configured` | Pauses and alerts: an operator must put the client id back or revoke the connection (section 2.2) |
 
 A paused job is re-queued on `connection.restored` and cancelled on `connection.revoked` (section 9). It must complete exactly once after a pause (T11): make each job step idempotent, keyed on your own job id.
 

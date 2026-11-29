@@ -415,6 +415,45 @@ func (r Repo) MarkNeedsReauth(ctx context.Context, id, leaseID, reason string) (
 	return tag.RowsAffected() == 1, nil
 }
 
+// ReasonClientNotConfigured is the last error of a connection suspended
+// because its OAuth client is not in the configuration.
+const ReasonClientNotConfigured = "oauth_client_not_configured"
+
+// SuspendLeased suspends an active connection under the lease this request
+// holds, records the reason as its last error and clears the lease. It
+// returns the connection as it is now, or nil if the lease is no longer
+// this request's or the connection is no longer active.
+func (r Repo) SuspendLeased(ctx context.Context, id, leaseID, reason string) (*Connection, error) {
+	c, err := scanConn(r.db.QueryRow(ctx, `UPDATE connections SET status_before_suspension = status, status = 'suspended',
+		suspended_at = now(), last_error = $3, refresh_lease_until = NULL, refresh_lease_id = NULL, updated_at = now()
+		WHERE id = $1 AND refresh_lease_id = $2 AND status = 'active'
+		RETURNING `+connCols, id, leaseID, reason))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	return c, err
+}
+
+// ConnectionsPerClient counts the connections of each OAuth client id found
+// in the table, whatever the configuration says.
+func (r Repo) ConnectionsPerClient(ctx context.Context) (map[string]int, error) {
+	rows, err := r.db.Query(ctx, `SELECT oauth_client, count(*) FROM connections GROUP BY oauth_client`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}
+
 // ReleaseLease clears the lease after a refresh that changed nothing.
 func (r Repo) ReleaseLease(ctx context.Context, id, leaseID, lastError string) error {
 	_, err := r.db.Exec(ctx, `UPDATE connections SET refresh_lease_until = NULL, refresh_lease_id = NULL,
@@ -580,13 +619,17 @@ func (r Repo) SuspendOwner(ctx context.Context, ownerID string) ([]*Connection, 
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*Connection, error) { return scanConn(row) })
 }
 
-// RestoreOwner moves the owner's suspended connections back to the state
-// held before suspension and returns them as they are now.
-func (r Repo) RestoreOwner(ctx context.Context, ownerID string) ([]*Connection, error) {
+// RestoreOwner moves the owner's suspended connections on the given OAuth
+// clients back to the state held before suspension and returns them as they
+// are now. A connection on a client that is not configured stays suspended:
+// it has no adapter to work with (section 4.3). The last error that recorded
+// such a suspension is cleared.
+func (r Repo) RestoreOwner(ctx context.Context, ownerID string, oauthClients []string) ([]*Connection, error) {
 	rows, err := r.db.Query(ctx, `UPDATE connections SET status = COALESCE(status_before_suspension, 'active'),
-		status_before_suspension = NULL, suspended_at = NULL, updated_at = now()
-		WHERE owner_type = 'user' AND owner_id = $1 AND status = 'suspended'
-		RETURNING `+connCols, ownerID)
+		status_before_suspension = NULL, suspended_at = NULL, updated_at = now(),
+		last_error = CASE WHEN last_error = $3 THEN NULL ELSE last_error END
+		WHERE owner_type = 'user' AND owner_id = $1 AND status = 'suspended' AND oauth_client = ANY($2)
+		RETURNING `+connCols, ownerID, oauthClients, ReasonClientNotConfigured)
 	if err != nil {
 		return nil, err
 	}

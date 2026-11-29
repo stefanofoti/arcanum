@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -29,23 +31,32 @@ func (s *Service) SetKeycloak(c *keycloak.Client) { s.kc = c }
 func (s *Service) Run(ctx context.Context) {
 	tick := time.NewTicker(s.cfg.KeycloakSync.DisabledInterval)
 	defer tick.Stop()
+	s.WarnUnknownClients(ctx)
 	var lastPurge time.Time
-	for {
-		if err := s.Sync(ctx, false); err != nil && ctx.Err() == nil {
-			s.log.Error("keycloak sync failed", "err", err)
-		}
-		if err := s.KeepAliveRound(ctx); err != nil && ctx.Err() == nil {
-			s.log.Error("keep-alive failed", "err", err)
-		}
-		if err := s.RewrapKeys(ctx); err != nil && ctx.Err() == nil {
-			s.log.Error("master-key re-wrap failed", "err", err)
-		}
-		if time.Since(lastPurge) >= time.Hour {
-			if err := s.st.PurgeExpired(ctx, EventRetention, time.Duration(s.cfg.AuditRetentionDays)*24*time.Hour); err != nil {
-				s.log.Error("retention purge failed", "err", err)
-			} else {
-				lastPurge = time.Now()
+	step := func(what string, f func() error) {
+		// A panic in one step is logged and the loop goes on: the
+		// background work must not stop the instance.
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Error(what+" panicked", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 			}
+		}()
+		if err := f(); err != nil && ctx.Err() == nil {
+			s.log.Error(what+" failed", "err", err)
+		}
+	}
+	for {
+		step("keycloak sync", func() error { return s.Sync(ctx, false) })
+		step("keep-alive", func() error { return s.KeepAliveRound(ctx) })
+		step("master-key re-wrap", func() error { return s.RewrapKeys(ctx) })
+		if time.Since(lastPurge) >= time.Hour {
+			step("retention purge", func() error {
+				err := s.st.PurgeExpired(ctx, EventRetention, time.Duration(s.cfg.AuditRetentionDays)*24*time.Hour)
+				if err == nil {
+					lastPurge = time.Now()
+				}
+				return err
+			})
 		}
 		select {
 		case <-ctx.Done():
@@ -53,6 +64,36 @@ func (s *Service) Run(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+// WarnUnknownClients logs one warning per OAuth client id that connections
+// use and the configuration does not define, with the number of those
+// connections. They cannot be refreshed or revoked at the provider; the
+// gauge arcanum_connections_unknown_client says the same to monitoring.
+func (s *Service) WarnUnknownClients(ctx context.Context) {
+	unknown, err := s.unknownClients(ctx)
+	if err != nil {
+		s.log.Error("count connections per OAuth client", "err", err)
+		return
+	}
+	for _, id := range slices.Sorted(maps.Keys(unknown)) {
+		s.log.Warn("connections use an OAuth client that is not configured: they are suspended at their next refresh; "+
+			"put the client id back in oauth_clients or revoke them", "oauth_client", id, "connections", unknown[id])
+	}
+}
+
+// unknownClients counts the connections per OAuth client id without an adapter.
+func (s *Service) unknownClients(ctx context.Context) (map[string]int, error) {
+	per, err := s.st.Repo().ConnectionsPerClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for id := range per {
+		if _, err := s.adapter(id); err == nil {
+			delete(per, id)
+		}
+	}
+	return per, nil
 }
 
 // Sync runs the disabled-users check, and the per-owner check when it is due
@@ -178,20 +219,37 @@ func (s *Service) suspendOwner(ctx context.Context, owner string) error {
 
 // restoreOwner returns suspended connections to their previous state. The
 // event is connection.restored; its status says whether the connection is
-// active again or still needs re-authorization.
+// active again or still needs re-authorization. A connection on an OAuth
+// client that is not configured stays suspended; one suspended for that
+// reason is restored, with reason oauth_client_configured, once its client
+// is configured again.
 func (s *Service) restoreOwner(ctx context.Context, owner string) error {
 	return s.st.InTx(ctx, func(tx store.Repo) error {
-		conns, err := tx.RestoreOwner(ctx, owner)
+		before, err := tx.ConnectionsOfOwner(ctx, owner)
+		if err != nil {
+			return err
+		}
+		lastError := map[string]string{}
+		for _, c := range before {
+			if c.LastError != nil {
+				lastError[c.ID] = *c.LastError
+			}
+		}
+		conns, err := tx.RestoreOwner(ctx, owner, s.configuredClients())
 		if err != nil {
 			return err
 		}
 		for _, c := range conns {
+			reason := "owner_enabled"
+			if lastError[c.ID] == store.ReasonClientNotConfigured {
+				reason = "oauth_client_configured"
+			}
 			if err := tx.InsertEvent(ctx, "connection.restored", c.ID, c.OAuthClient,
-				s.eventPayload("connection.restored", c, "owner_enabled")); err != nil {
+				s.eventPayload("connection.restored", c, reason)); err != nil {
 				return err
 			}
 			if err := tx.InsertAudit(ctx, store.Audit{Caller: syncActor, UserID: owner, ConnectionID: c.ID,
-				Action: "connection.restore", Outcome: "success", Reason: "owner_enabled"}); err != nil {
+				Action: "connection.restore", Outcome: "success", Reason: reason}); err != nil {
 				return err
 			}
 		}
@@ -216,12 +274,19 @@ func (s *Service) revokeOwner(ctx context.Context, owner, reason string) error {
 // data and records connection.revoked (flow 5.6). The provider call runs
 // outside any transaction. If the provider cannot be reached, the
 // connection is deleted all the same: Arcanum can no longer use it, and the
-// failure is in the audit log so the grant can be removed later.
+// failure is in the audit log so the grant can be removed later. The same
+// holds when the connection's OAuth client is not configured: the audit
+// outcome is then provider_revoke_skipped.
 func (s *Service) revoke(ctx context.Context, c *store.Connection, reason, actor string) error {
 	revokeOutcome := "success"
-	if rt, err := s.refreshTokenOf(c); err != nil {
+	if a, err := s.adapter(c.OAuthClient); err != nil {
+		// No adapter, no provider call: the grant stays at the provider until
+		// the user removes it there, or it expires unused.
+		revokeOutcome = "provider_revoke_skipped"
+		s.log.Warn("provider revocation skipped: OAuth client not configured", "connection", c.ID, "oauth_client", c.OAuthClient)
+	} else if rt, err := s.refreshTokenOf(c); err != nil {
 		revokeOutcome = "decrypt_failed"
-	} else if err := s.adapters[c.OAuthClient].Revoke(ctx, rt); err != nil {
+	} else if err := a.Revoke(ctx, rt); err != nil {
 		revokeOutcome = "provider_revoke_failed"
 		s.log.Warn("provider revocation failed", "connection", c.ID, "err", err)
 	}

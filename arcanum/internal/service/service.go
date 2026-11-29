@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -88,6 +89,32 @@ func New(cfg *config.Config, st *store.Store, keys *crypto.Keyring, adapters map
 	return s
 }
 
+// configActor is recorded in the audit log for changes Arcanum makes because
+// of its own configuration.
+const configActor = "arcanum:config"
+
+// adapter returns the adapter of an OAuth client. A connection or a pending
+// consent can name a client that is no longer in the configuration (renamed
+// or removed); that is oauth_client_not_configured, never a nil adapter.
+func (s *Service) adapter(oauthClient string) (provider.Adapter, error) {
+	if a := s.adapters[oauthClient]; a != nil {
+		return a, nil
+	}
+	return nil, Err(store.ReasonClientNotConfigured)
+}
+
+// configuredClients lists the OAuth clients that have an adapter.
+func (s *Service) configuredClients() []string {
+	out := make([]string, 0, len(s.adapters))
+	for id, a := range s.adapters {
+		if a != nil {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Owner is the owner of a connection in requests and responses.
 type Owner struct {
 	Type string `json:"type"`
@@ -133,7 +160,7 @@ func (s *Service) Authorize(ctx context.Context, c *auth.Caller, u *auth.User, r
 	existing, err := repo.ConnectionByOwner(ctx, "user", u.Sub, in.OAuthClient)
 	switch {
 	case err == nil && existing.Status == "suspended":
-		return nil, Err("owner_suspended")
+		return nil, s.statusErr(existing)
 	case err == nil:
 		hint = existing.ExternalEmail // re-authorize the same account
 	case !errors.Is(err, store.ErrNotFound):
@@ -225,7 +252,11 @@ func (s *Service) newState(ctx context.Context, c *auth.Caller, u *auth.User, in
 		Reusable:       reusable,
 		ExpiresAt:      time.Now().Add(StateTTL).UTC().Truncate(time.Second),
 	}
-	st.AuthorizeURL = s.adapters[in.OAuthClient].AuthorizeURL(provider.AuthorizeParams{
+	a, err := s.adapter(in.OAuthClient)
+	if err != nil {
+		return nil, err
+	}
+	st.AuthorizeURL = a.AuthorizeURL(provider.AuthorizeParams{
 		State:         state,
 		CodeChallenge: base64.RawURLEncoding.EncodeToString(sum[:]),
 		Scopes:        in.Scopes,
@@ -324,6 +355,9 @@ func (s *Service) Complete(ctx context.Context, c *auth.Caller, u *auth.User, co
 		if st.ConnectionID != nil && st.InitiatingUser == u.Sub {
 			conn, err := repo.Connection(ctx, *st.ConnectionID)
 			if err == nil {
+				if _, err := s.adapter(conn.OAuthClient); err != nil {
+					return nil, err // its client left the configuration meanwhile (R37)
+				}
 				return s.view(ctx, c, conn)
 			}
 		}
@@ -342,6 +376,14 @@ func (s *Service) Complete(ctx context.Context, c *auth.Caller, u *auth.User, co
 			Outcome: "denied", Reason: "owner_mismatch"})
 		return nil, Err("owner_mismatch")
 	}
+	// The client of the consent may have left the configuration meanwhile.
+	// The state is left as it is: it expires.
+	adapter, err := s.adapter(st.OAuthClient)
+	if err != nil {
+		s.audit(ctx, store.Audit{Caller: c.Def.ID, UserID: u.Sub, Action: "connection.complete",
+			Outcome: "failed", Reason: store.ReasonClientNotConfigured})
+		return nil, err
+	}
 	claimed, err := repo.ClaimCompletion(ctx, st.ID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, Err("invalid_completion") // claimed concurrently
@@ -355,7 +397,7 @@ func (s *Service) Complete(ctx context.Context, c *auth.Caller, u *auth.User, co
 	}
 
 	// 3. Code exchange with the PKCE verifier, outside any transaction.
-	toks, err := s.adapters[claimed.OAuthClient].ExchangeCode(ctx, code, claimed.PKCEVerifier)
+	toks, err := adapter.ExchangeCode(ctx, code, claimed.PKCEVerifier)
 	if err != nil {
 		s.audit(ctx, store.Audit{Caller: c.Def.ID, UserID: u.Sub, Action: "connection.complete",
 			Outcome: "failed", Reason: errCode(err)})
@@ -377,7 +419,7 @@ func (s *Service) Complete(ctx context.Context, c *auth.Caller, u *auth.User, co
 			return nil, Err("external_account_mismatch")
 		}
 		if existing.Status == "suspended" {
-			return nil, Err("owner_suspended")
+			return nil, s.statusErr(existing)
 		}
 	}
 
@@ -567,7 +609,7 @@ func (s *Service) Token(ctx context.Context, c *auth.Caller, u *auth.User, req T
 			return nil, deny(Err("delegation_required"), conn.ID)
 		}
 	}
-	if e := statusErr(conn.Status); e != nil {
+	if e := s.statusErr(conn); e != nil {
 		return nil, deny(e.With("integration", in.ID), conn.ID)
 	}
 	if !covers(conn.GrantedScopes, in.Scopes) {
@@ -654,7 +696,8 @@ func (s *Service) accessToken(ctx context.Context, conn *store.Connection, minTT
 	if tok, err := s.cached(conn, minTTL); err != nil || tok != nil {
 		return tok, err
 	}
-	ch := s.sf.DoChan(conn.ID, func() (any, error) {
+	ch := s.sf.DoChan(conn.ID, func() (v any, err error) {
+		defer s.recoverRefresh(conn.ID, &err)
 		// One token of the connection's bucket per shared refresh, not per waiter.
 		if ok, wait := s.lim.refresh.Allow(conn.ID); !ok {
 			return wait, errRefreshLimited
@@ -676,6 +719,11 @@ func (s *Service) accessToken(ctx context.Context, conn *store.Connection, minTT
 			return nil, s.limited("refresh", "", wait)
 		}
 		if r.Err != nil {
+			// The result is shared by every waiter; each caller adds its own fields.
+			var e *Error
+			if errors.As(r.Err, &e) {
+				return nil, e.clone()
+			}
 			return nil, r.Err
 		}
 		return r.Val.(*issued), nil
@@ -726,6 +774,11 @@ func (s *Service) refresh(ctx context.Context, id string, minTTL time.Duration) 
 		}
 	}
 
+	adapter, err := s.adapter(conn.OAuthClient)
+	if err != nil {
+		return nil, s.clientNotConfigured(ctx, conn, leaseID)
+	}
+
 	ref := rowRef(conn)
 	dk, err := s.keys.UnwrapDataKey(ref, conn.KeyVersion, conn.DataKey)
 	if err != nil {
@@ -742,7 +795,7 @@ func (s *Service) refresh(ctx context.Context, id string, minTTL time.Duration) 
 	clear(rtRaw)
 
 	// Provider call outside any transaction (section 5.4, step 4).
-	toks, err := s.adapters[conn.OAuthClient].Refresh(ctx, rt)
+	toks, err := adapter.Refresh(ctx, rt)
 	if err != nil {
 		if pe, ok := provider.AsError(err); ok {
 			s.metrics.Inc("arcanum_provider_refresh_total", "outcome", map[provider.Kind]string{
@@ -803,7 +856,7 @@ func (s *Service) waitForLease(ctx context.Context, id string, minTTL time.Durat
 		if err != nil {
 			return nil, false, err
 		}
-		if e := statusErr(c.Status); e != nil {
+		if e := s.statusErr(c); e != nil {
 			return nil, false, e
 		}
 		if tok, err := s.cached(c, minTTL); err != nil || tok != nil {
@@ -814,6 +867,47 @@ func (s *Service) waitForLease(ctx context.Context, id string, minTTL time.Durat
 		}
 	}
 	return nil, true, nil
+}
+
+// clientNotConfigured handles a refresh of a connection whose OAuth client
+// is not in the configuration: no provider call is possible. The connection
+// is suspended under the lease, so the keep-alive skips it and the next
+// request answers at once; the event and the audit row say why. Only an
+// operator can resolve it: put the client id back, or revoke the connection.
+func (s *Service) clientNotConfigured(ctx context.Context, conn *store.Connection, leaseID string) error {
+	const reason = store.ReasonClientNotConfigured
+	s.log.Error("connection on an OAuth client that is not configured: suspended",
+		"connection", conn.ID, "oauth_client", conn.OAuthClient)
+	err := s.st.InTx(ctx, func(tx store.Repo) error {
+		c, err := tx.SuspendLeased(ctx, conn.ID, leaseID, reason)
+		if err != nil || c == nil {
+			return err
+		}
+		if err := tx.InsertEvent(ctx, "connection.suspended", c.ID, c.OAuthClient,
+			s.eventPayload("connection.suspended", c, reason)); err != nil {
+			return err
+		}
+		return tx.InsertAudit(ctx, store.Audit{Caller: configActor, UserID: c.OwnerID, ConnectionID: c.ID,
+			Action: "connection.suspend", Outcome: "success", Reason: reason})
+	})
+	if err != nil {
+		// Do not keep the lease of a row nobody can refresh.
+		_ = s.st.Repo().ReleaseLease(ctx, conn.ID, leaseID, reason)
+		return err
+	}
+	return Err(reason)
+}
+
+// recoverRefresh turns a panic of a refresh into an error. It runs inside
+// the single-flight function: a panic there is raised again in a new
+// goroutine when other callers wait on the same key, where nothing can
+// recover it and the process stops. It is a last defence: the lease of the
+// refresh stays until it expires.
+func (s *Service) recoverRefresh(connID string, err *error) {
+	if r := recover(); r != nil {
+		s.log.Error("refresh panicked", "connection", connID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		*err = fmt.Errorf("refresh of connection %s panicked: %v", connID, r)
+	}
 }
 
 // refreshFailed applies the mapping table of section 6.7.
@@ -906,10 +1000,13 @@ func (s *Service) view(ctx context.Context, c *auth.Caller, conn *store.Connecti
 }
 
 func (s *Service) viewWith(c *auth.Caller, conn *store.Connection, dels []store.Delegation) *ConnectionView {
-	oc, _ := s.cfg.OAuthClient(conn.OAuthClient)
+	provider := "" // a client that is not configured has none (R37)
+	if oc, ok := s.cfg.OAuthClient(conn.OAuthClient); ok {
+		provider = oc.Provider
+	}
 	v := &ConnectionView{
 		ID: conn.ID, Owner: Owner{Type: conn.OwnerType, ID: conn.OwnerID}, OAuthClient: conn.OAuthClient,
-		Provider: oc.Provider, Status: conn.Status, GrantedScopes: conn.GrantedScopes,
+		Provider: provider, Status: conn.Status, GrantedScopes: conn.GrantedScopes,
 		ExternalAccount: ExternalAccount{Sub: conn.ExternalSub, Email: conn.ExternalEmail},
 		Integrations:    []IntegrationStatus{}, Delegations: []DelegationView{},
 		CreatedAt: conn.CreatedAt.UTC(), LastRefreshAt: conn.LastRefreshAt, LastError: conn.LastError,
@@ -965,9 +1062,15 @@ func (s *Service) audit(ctx context.Context, a store.Audit) {
 	}
 }
 
-func statusErr(status string) *Error {
-	switch status {
+// statusErr is the refusal a connection's state implies. A suspended
+// connection whose OAuth client is not configured answers that, not
+// owner_suspended: the owner was not disabled, and only an operator can help.
+func (s *Service) statusErr(c *store.Connection) *Error {
+	switch c.Status {
 	case "suspended":
+		if _, err := s.adapter(c.OAuthClient); err != nil {
+			return Err(store.ReasonClientNotConfigured)
+		}
 		return Err("owner_suspended")
 	case "needs_reauth":
 		return Err("reauth_required")

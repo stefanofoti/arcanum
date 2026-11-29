@@ -116,6 +116,7 @@ paths:
         "422": { $ref: "#/components/responses/Invalid" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /v1/oauth/callback:
     get:
@@ -361,6 +362,9 @@ paths:
         user JWT it must be the owner's; without one the caller needs `may_revoke`
         (otherwise `401 invalid_user_token`). Once deleted the connection no
         longer exists: a repeat answers `404`, which the caller treats as done.
+        If the connection's OAuth client is no longer configured, the grant
+        cannot be revoked at the provider: the connection is deleted all the
+        same.
       security:
         - serviceToken: []
           userToken: []
@@ -672,6 +676,10 @@ components:
         `provider_unavailable`: the provider cannot be reached; retry with
         backoff, the connection stays `active`. `release_paused`: an operator
         paused token release; retry with backoff, no user notification.
+        `oauth_client_not_configured`: the connection, or the consent being
+        completed, names an OAuth client that is not in Arcanum's
+        configuration; the connection is `suspended` until an operator puts
+        the client back or revokes it. Alert; no user notification.
       headers:
         Cache-Control: { $ref: "#/components/headers/NoStore" }
       content:
@@ -711,6 +719,7 @@ components:
             - provider_error
             - provider_unavailable
             - release_paused
+            - oauth_client_not_configured
             - internal_error
         integration:
           type: string
