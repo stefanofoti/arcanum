@@ -81,6 +81,53 @@ bad "public route that is not a path" 'PUBLIC_PATHS="api/*"'
 bad "public route with a wildcard inside" 'PUBLIC_PATHS="/api/*/x"'
 ok "refused: BEARER=proxy without an audience, unknown BEARER, public routes over / or /oauth2 or not a path"
 
+# --runtime: host names are read at start, not written into the files; public routes stay in them.
+mkr() { # file app [extra lines]
+  printf 'INSTANCE=acme\nAPP=%s\nBACKEND=backend-%s:8080\nBEARER=proxy\nBEARER_AUDIENCE=%s-api\n%s\n' "$2" "$2" "$2" "${3:-}" > "$1"
+}
+mkr "$w/r.env" app5 $'TLS_IMPORT=tls_dev\nPUBLIC_PATHS="/api/public/* /health"'
+mkdir "$w/rt"
+"$here/render.sh" --runtime "$w/r.env" "$w/rt" >/dev/null || fails "render --runtime"
+! grep -rqi 'example\|/realms/acme"' "$w/rt/oauth2-proxy" "$w/rt/caddy" || fails "--runtime wrote a host name"
+head -5 "$w/rt/caddy/apps.d/app5.caddy" | grep -q '^{\$APP5_HOST} {$' || fails "--runtime Caddy host placeholder"
+grep -qF '@public path /api/public/* /health' "$w/rt/caddy/apps.d/app5.caddy" && ! grep -q '{\$[A-Z0-9_]*PUBLIC' "$w/rt/caddy/apps.d/app5.caddy" || fails "--runtime public routes not written into the Caddy block"
+grep -q 'issuerURL: \${ARCANUM_ISSUER}' "$w/rt/oauth2-proxy/app5.yaml" && ! grep -qE '^(redirect_url|extra_jwt_issuers|whitelist_domains) ' "$w/rt/oauth2-proxy/app5.cfg" || fails "--runtime oauth2-proxy files"
+grep -qF 'ARCANUM_ISSUER: https://${AUTH_HOST:?set AUTH_HOST in .env}/realms/acme' "$w/rt/oauth2-proxy.d/app5.compose.yaml" \
+  && grep -qF 'OAUTH2_PROXY_EXTRA_JWT_ISSUERS: https://${AUTH_HOST:?set AUTH_HOST in .env}/realms/acme=app5-api' "$w/rt/oauth2-proxy.d/app5.compose.yaml" \
+  && grep -qF 'OAUTH2_PROXY_REDIRECT_URL: https://${APP5_HOST:?set APP5_HOST in .env}/oauth2/callback' "$w/rt/oauth2-proxy.d/app5.compose.yaml" || fails "--runtime Compose environment"
+! grep -rE '@[A-Z_]+@' "$w/rt" || fails "unreplaced placeholder with --runtime"
+ok "--runtime: no host name in the files, Caddy and oauth2-proxy read them at start; public routes written into the Caddy block"
+mkr "$w/x.env" app5 'APP_HOST=app5.acme.example.ch'
+if "$here/render.sh" --runtime "$w/x.env" "$w/x" >/dev/null 2>&1; then fails "--runtime accepted APP_HOST"; fi
+mkr "$w/x.env" app5 $'EDGE=nginx\nNGINX_TLS_INCLUDE=/etc/nginx/tls.conf'
+if "$here/render.sh" --runtime "$w/x.env" "$w/x" >/dev/null 2>&1; then fails "--runtime accepted EDGE=nginx"; fi
+mkr "$w/x.env" app5 'APP_HOST_VAR=app5-host'
+if "$here/render.sh" --runtime "$w/x.env" "$w/x" >/dev/null 2>&1; then fails "--runtime accepted a bad variable name"; fi
+for v in '/' '/*' '/health /*' '/oauth2/auth' 'api/*' '/api/*/x'; do
+  mkr "$w/x.env" app5 "PUBLIC_PATHS=\"$v\""
+  if "$here/render.sh" --runtime "$w/x.env" "$w/x" >/dev/null 2>&1; then fails "--runtime accepted public routes: $v"; fi
+done
+mkr "$w/x.env" app5
+mkdir "$w/x0"
+"$here/render.sh" --runtime "$w/x.env" "$w/x0" >/dev/null && ! grep -q '@public' "$w/x0/caddy/apps.d/app5.caddy" || fails "--runtime without public routes"
+ok "refused with --runtime: values instead of variable names, EDGE=nginx, a bad variable name, public routes over / or /oauth2 or not a path; none needed"
+cat > "$w/rt/compose.yaml" <<'Y'
+services:
+  oauth2-proxy-app5:
+    extends: { file: oauth2-proxy.d/app5.compose.yaml, service: oauth2-proxy-app5 }
+secrets:
+  kc_acme_app5: { file: ./s5 }
+Y
+touch "$w/rt/s5"
+OAUTH2_PROXY_COOKIE_SECRET_APP5=x APP5_HOST=app5.acme.example.ch AUTH_HOST=auth.example.ch docker compose -f "$w/rt/compose.yaml" config -q || fails "--runtime compose config"
+if OAUTH2_PROXY_COOKIE_SECRET_APP5=x AUTH_HOST=auth.example.ch docker compose -f "$w/rt/compose.yaml" config -q 2>/dev/null; then fails "--runtime compose accepted a missing host"; fi
+printf '{\n\tauto_https off\n}\n(tls_dev) {\n}\nimport caddy/apps.d/*.caddy\n' > "$w/rt/Caddyfile"
+docker run --rm -e APP5_HOST=app5.acme.example.ch -v "$w/rt":/etc/caddy:ro "${CADDY_IMAGE:-caddy:2.11-alpine}" \
+  caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>/dev/null > "$w/rt/caddy.json" || fails "--runtime caddy adapt"
+jq -e '[.. | .host? | select(. == ["app5.acme.example.ch"])] | length > 0' "$w/rt/caddy.json" >/dev/null \
+  && jq -e '[.. | .path? | select(. == ["/api/public/*", "/health"])] | length > 0' "$w/rt/caddy.json" >/dev/null || fails "--runtime Caddy host from the environment, public routes from the block"
+ok "--runtime: Compose needs the host names; Caddy takes the host from its environment"
+
 # Compose: the instance's file extends the rendered services.
 cat > "$w/acme/compose.yaml" <<'Y'
 services:
@@ -140,4 +187,45 @@ docker run --rm --add-host backend-app1:127.0.0.1 --add-host backend-app2:127.0.
   -v "$w/ng/k.pem:/etc/nginx/k.pem:ro" -v "$w/ng/nginx/apps.d:/etc/nginx/apps.d:ro" -v "$w/ng/nginx/arcanum.d:/etc/nginx/arcanum.d:ro" \
   "${NGINX_IMAGE:-nginx:1.28-alpine}" nginx -t >/dev/null 2>&1 || fails "nginx -t"
 ok "nginx validates the server blocks of two applications and the Arcanum callback"
+
+# oauth2-proxy's own routes: from outside, only sign-in, callback and sign-out reach it.
+# A stub answers every path like its session check, with a token in Authorization and
+# X-Auth-Request-*; no other /oauth2/ spelling may reach it or return a token.
+net=arcanum-proxy-test-$$
+docker network create "$net" >/dev/null
+stop() { docker rm -f "$net-stub" "$net-backend" "$net-caddy" "$net-nginx" >/dev/null 2>&1; docker network rm "$net" >/dev/null 2>&1; rm -rf "$w"; }
+trap stop EXIT
+printf 'events {}\nhttp { server { listen 4180; location / { add_header Authorization "Bearer leaked" always; add_header X-Auth-Request-Access-Token leaked always; add_header X-Auth-Request-Email leaked@x always; return 202 "stub-proxy $request_uri\\n"; } } }\n' > "$w/stub.conf"
+printf 'events {}\nhttp { server { listen 8080; location / { return 200 "backend\\n"; } } }\n' > "$w/backend.conf"
+docker run -d --name "$net-stub" --network "$net" --network-alias oauth2-proxy-app1 -v "$w/stub.conf:/etc/nginx/nginx.conf:ro" "${NGINX_IMAGE:-nginx:1.28-alpine}" >/dev/null
+docker run -d --name "$net-backend" --network "$net" --network-alias backend-app1 -v "$w/backend.conf:/etc/nginx/nginx.conf:ro" "${NGINX_IMAGE:-nginx:1.28-alpine}" >/dev/null
+mkdir "$w/edge"
+mk "$w/e.env" acme app1 app1.acme.example.ch backend-app1:8080 'TLS_IMPORT=tls_dev'
+"$here/render.sh" "$w/e.env" "$w/edge" >/dev/null
+printf '{\n\tauto_https disable_redirects\n}\n(tls_dev) {\n\ttls internal\n}\nimport caddy/apps.d/*.caddy\n' > "$w/edge/Caddyfile"
+docker run -d --name "$net-caddy" --network "$net" -p 127.0.0.1::443 -v "$w/edge":/etc/caddy:ro "${CADDY_IMAGE:-caddy:2.11-alpine}" >/dev/null
+docker run -d --name "$net-nginx" --network "$net" -p 127.0.0.1::443 \
+  -v "$w/ng/nginx.conf:/etc/nginx/nginx.conf:ro" -v "$w/ng/tls.conf:/etc/nginx/tls.conf:ro" -v "$w/ng/c.pem:/etc/nginx/c.pem:ro" \
+  -v "$w/ng/k.pem:/etc/nginx/k.pem:ro" -v "$w/ng/nginx/apps.d/app1.conf:/etc/nginx/apps.d/app1.conf:ro" \
+  "${NGINX_IMAGE:-nginx:1.28-alpine}" >/dev/null
+edge_check() { # edge-container host
+  local port path out
+  port=$(docker port "$1" 443/tcp | head -1); port=${port##*:}
+  for _ in $(seq 40); do curl --noproxy "*" -sk -o /dev/null --connect-to "$2:443:127.0.0.1:$port" "https://$2/oauth2/start" && break; sleep 0.5; done
+  for path in /oauth2/auth /oauth2/auth/ /oauth2/Auth /oauth2/AUTH/ /oauth2/userinfo /oauth2/userinfo/ /oauth2/UserInfo \
+    /oauth2/%61uth /oauth2/auth%2f /oauth2//auth /oauth2/./auth /oauth2/x/../auth '/oauth2/auth;x' '/oauth2/auth?rd=/' \
+    /oauth2/start/../auth /oauth2/static/x /oauth2/ /oauth2/START /oauth2/Sign_In; do
+    out=$(curl --noproxy "*" -sk -i --path-as-is --connect-to "$2:443:127.0.0.1:$port" -H 'Cookie: __Host-app1=x' "https://$2$path")
+    if grep -qi 'leaked\|stub-proxy' <<<"$out"; then fails "$1: $path reaches oauth2-proxy's check or returns its token"; fi
+  done
+  for path in /oauth2/start /oauth2/callback /oauth2/sign_in /oauth2/sign_out; do
+    out=$(curl --noproxy "*" -sk -i --connect-to "$2:443:127.0.0.1:$port" "https://$2$path")
+    grep -q "stub-proxy $path" <<<"$out" || fails "$1: $path does not reach oauth2-proxy"
+    ! grep -qi 'leaked' <<<"$out" || fails "$1: $path returns a token or identity header"
+  done
+}
+edge_check "$net-caddy" app1.acme.example.ch
+ok "Caddy: only sign-in, callback and sign-out reach oauth2-proxy; 19 spellings refused: the check, the user info, other cases of the four routes"
+edge_check "$net-nginx" app1.acme.example.ch
+ok "nginx: the same"
 echo "WP 1.4 template test passed"

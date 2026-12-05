@@ -3,9 +3,16 @@
 # oauth2-proxy too). Rendered by ops/proxy/render.sh.
 @APP_HOST@ {
 @TLS_LINE@
-	# oauth2-proxy endpoints: sign-in, callback, sign-out.
+	# oauth2-proxy endpoints: sign-in, callback, sign-out only. The session check
+	# and user info return the access token: only forward_auth below asks them
+	# (README, "oauth2-proxy's own routes"). path_regexp: the path matcher ignores case.
 	handle /oauth2/* {
-		reverse_proxy @PROXY_SERVICE@:4180
+		@oauth2_private not path_regexp ^/oauth2/(start|callback|sign_in|sign_out)$
+		respond @oauth2_private 404
+		reverse_proxy @PROXY_SERVICE@:4180 {
+			header_down -Authorization
+			header_down -X-Auth-Request-*
+		}
 	}
 
 @CADDY_PUBLIC@@CADDY_BEARER@

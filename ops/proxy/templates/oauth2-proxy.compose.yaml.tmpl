@@ -12,7 +12,7 @@ services:
       - --alpha-config=/etc/oauth2-proxy/@APP@.yaml
     environment:
       OAUTH2_PROXY_COOKIE_SECRET: ${@COOKIE_SECRET_VAR@:?set @COOKIE_SECRET_VAR@ in .env}
-    volumes:
+@OAUTH2_ENV@    volumes:
       - @CONFIG_DIR@:/etc/oauth2-proxy:ro
     secrets: [@CLIENT_SECRET_NAME@]
     restart: on-failure

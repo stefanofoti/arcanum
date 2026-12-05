@@ -98,6 +98,7 @@ The onboarding of an instance is scripted (`../ops/README.md`, E1): realm from t
 - The SPA holds no token. It calls its backend with the session cookie (`__Host-<app>`, `SameSite=Lax`), and sends a CSRF token on every write.
 - On `401` from its backend, the SPA sends the browser to the login of oauth2-proxy and comes back to the same page.
 - Logout goes through oauth2-proxy's sign-out, which also ends the Keycloak session.
+- From the browser, only `/oauth2/start`, `/oauth2/callback`, `/oauth2/sign_in` and `/oauth2/sign_out` reach oauth2-proxy; every other `/oauth2/` path, `/oauth2/auth` and `/oauth2/userinfo` included, answers `404` (`../ops/proxy/README.md`, "oauth2-proxy's own routes"). To learn who the user is, or whether the session is still valid, the SPA asks its backend, which reads the JWT.
 
 ### 3.3 Sessions
 

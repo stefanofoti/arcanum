@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Render the oauth2-proxy and Caddy files of one application (design WP 1.4).
 #
-#   ops/proxy/render.sh <app.env> <output dir>
+#   ops/proxy/render.sh [--runtime] <app.env> <output dir>
 #
+# --runtime (EDGE=caddy only): no host name in the files. The Caddy block reads
+# {$APP_HOST_VAR} from the edge's environment, the oauth2-proxy service its host names
+# from the Compose environment (.env). README, "Values read at start".
 # Writes into the output dir (the instance's Compose project):
 #   oauth2-proxy/<APP>.cfg, oauth2-proxy/<APP>.yaml   oauth2-proxy configuration
 #   oauth2-proxy.d/<APP>.compose.yaml                 Compose service (extends: or include:)
@@ -16,22 +19,37 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "render.sh: $*" >&2; exit 1; }
-[[ $# -eq 2 ]] || die "usage: render.sh <app.env> <output dir>"
+runtime=false
+if [[ ${1:-} == --runtime ]]; then runtime=true; shift; fi
+[[ $# -eq 2 ]] || die "usage: render.sh [--runtime] <app.env> <output dir>"
 envfile=$1 out=$2
 [[ -f $envfile ]] || die "no such file: $envfile"
 # shellcheck disable=SC1090
 (source "$envfile") >/dev/null 2>&1 || die "$envfile does not source"
 source "$envfile"
-for v in INSTANCE APP APP_HOST ISSUER BACKEND; do [[ -n ${!v:-} ]] || die "$envfile: $v is not set"; done
+for v in INSTANCE APP BACKEND; do [[ -n ${!v:-} ]] || die "$envfile: $v is not set"; done
 [[ $APP =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "APP must be a client id of letters, digits and -: $APP"
 [[ $INSTANCE =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "INSTANCE must be a realm name: $INSTANCE"
-[[ $APP_HOST =~ ^[a-z0-9.-]+$ ]] || die "APP_HOST must be a host name: $APP_HOST"
-[[ $ISSUER == https://*/realms/$INSTANCE ]] || die "ISSUER must be https://<host>/realms/$INSTANCE, not $ISSUER"
+up=$(echo "$APP" | tr 'a-z-' 'A-Z_')
+if [[ $runtime == true ]]; then
+  # Names of the variables that hold the host names at start, not the values.
+  APP_HOST_VAR=${APP_HOST_VAR:-${up}_HOST} AUTH_HOST_VAR=${AUTH_HOST_VAR:-AUTH_HOST}
+  for v in APP_HOST_VAR AUTH_HOST_VAR; do
+    [[ ${!v} =~ ^[A-Z_][A-Z0-9_]*$ ]] || die "$v must be a variable name: ${!v}"
+  done
+  [[ -z ${APP_HOST:-}${ISSUER:-} ]] || die "--runtime: APP_HOST and ISSUER come from the environment at start; set APP_HOST_VAR and AUTH_HOST_VAR instead"
+  APP_HOST="{\$$APP_HOST_VAR}"           # Caddy's placeholder, replaced when the edge starts
+  ISSUER='${ARCANUM_ISSUER}'              # oauth2-proxy's alpha configuration, replaced when it starts
+else
+  for v in APP_HOST ISSUER; do [[ -n ${!v:-} ]] || die "$envfile: $v is not set"; done
+  [[ $APP_HOST =~ ^[a-z0-9.-]+$ ]] || die "APP_HOST must be a host name: $APP_HOST"
+  [[ $ISSUER == https://*/realms/$INSTANCE ]] || die "ISSUER must be https://<host>/realms/$INSTANCE, not $ISSUER"
+  APP_HOST_VAR='' AUTH_HOST_VAR=''
+fi
 [[ $BACKEND =~ ^[a-z0-9.-]+:[0-9]+$ ]] || die "BACKEND must be service:port: $BACKEND"
 
 PROXY_SERVICE=${PROXY_SERVICE:-oauth2-proxy-$APP}
 CLIENT_SECRET_NAME=${CLIENT_SECRET_NAME:-kc_${INSTANCE}_${APP}}
-up=$(echo "$APP" | tr 'a-z-' 'A-Z_')
 COOKIE_SECRET_VAR=${COOKIE_SECRET_VAR:-OAUTH2_PROXY_COOKIE_SECRET_$up}
 REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
 COOKIE_REFRESH=${COOKIE_REFRESH:-4m}
@@ -47,6 +65,7 @@ OAUTH2_PROXY_IMAGE=${OAUTH2_PROXY_IMAGE:-quay.io/oauth2-proxy/oauth2-proxy:v7.12
 CONFIG_DIR=${CONFIG_DIR:-../oauth2-proxy}   # relative to oauth2-proxy.d/, where Compose resolves extends: paths
 EDGE=${EDGE:-caddy}
 [[ $EDGE == caddy || $EDGE == nginx ]] || die "EDGE must be caddy or nginx: $EDGE"
+[[ $runtime == false || $EDGE == caddy ]] || die "--runtime needs EDGE=caddy: nginx does not read its environment"
 APP_VAR=$(echo "$APP" | tr '-' '_')
 ARCANUM_SERVICE=${ARCANUM_SERVICE:-arcanum}
 if [[ $EDGE == nginx ]]; then
@@ -78,6 +97,17 @@ done
 # Snippets for the templates, one line per argument: add VAR line...
 add() { local -n _v=$1; shift; local l; for l in "$@"; do _v+=$l$'\n'; done; }
 CADDY_PUBLIC='' CADDY_BEARER='' NGINX_PUBLIC='' NGINX_AUTH_HEADER='' NGINX_BEARER_DISPATCH='' NGINX_BEARER_LOCATION='' OAUTH2_BEARER=''
+OAUTH2_HOSTS='' OAUTH2_ENV=''
+if [[ $runtime == true ]]; then
+  add OAUTH2_HOSTS '# redirect_url, whitelist_domains and the bearer issuer come from the environment' \
+    '# (render.sh --runtime: the Compose service sets them from .env).'
+  add OAUTH2_ENV '      # Host names from .env, read at start (render.sh --runtime).' \
+    '      OAUTH2_PROXY_REDIRECT_URL: https://${@APP_HOST_VAR@:?set @APP_HOST_VAR@ in .env}/oauth2/callback' \
+    '      OAUTH2_PROXY_WHITELIST_DOMAINS: ${@APP_HOST_VAR@:?set @APP_HOST_VAR@ in .env}' \
+    '      ARCANUM_ISSUER: https://${@AUTH_HOST_VAR@:?set @AUTH_HOST_VAR@ in .env}/realms/@INSTANCE@'
+else
+  add OAUTH2_HOSTS 'redirect_url = "https://@APP_HOST@/oauth2/callback"' 'whitelist_domains = ["@APP_HOST@"]'
+fi
 if [[ -n $PUBLIC_PATHS ]]; then
   read -r -a public <<< "$PUBLIC_PATHS"
   add CADDY_PUBLIC $'\t# Public routes: no session, no token check here; the backend checks its own' \
@@ -114,7 +144,12 @@ else
     $'\t\tproxy_set_header Authorization $http_authorization;'
   add OAUTH2_BEARER '' '# BEARER=proxy: a bearer JWT of the realm with audience @BEARER_AUDIENCE@ is a' \
     '# session too; any other bearer token is refused. The backend verifies it again.' \
-    'skip_jwt_bearer_tokens = true' 'extra_jwt_issuers = ["@ISSUER@=@BEARER_AUDIENCE@"]'
+    'skip_jwt_bearer_tokens = true'
+  if [[ $runtime == true ]]; then
+    add OAUTH2_ENV '      OAUTH2_PROXY_EXTRA_JWT_ISSUERS: https://${@AUTH_HOST_VAR@:?set @AUTH_HOST_VAR@ in .env}/realms/@INSTANCE@=@BEARER_AUDIENCE@'
+  else
+    add OAUTH2_BEARER 'extra_jwt_issuers = ["@ISSUER@=@BEARER_AUDIENCE@"]'
+  fi
 fi
 BEARER_AUDIENCE=${BEARER_AUDIENCE:-}
 TLS_LINE=
@@ -127,7 +162,7 @@ render() { # template, destination
   local t dst=$2 line k
   t=$(cat "$here/templates/$1")
   # Snippets first: they hold placeholders of their own.
-  for k in CADDY_PUBLIC CADDY_BEARER NGINX_PUBLIC NGINX_AUTH_HEADER NGINX_BEARER_DISPATCH NGINX_BEARER_LOCATION OAUTH2_BEARER INSTANCE APP APP_HOST ISSUER BACKEND PROXY_SERVICE CLIENT_SECRET_NAME COOKIE_SECRET_VAR REDIS_URL COOKIE_REFRESH COOKIE_EXPIRE SCOPE OAUTH2_PROXY_IMAGE CONFIG_DIR TLS_LINE APP_VAR NGINX_TLS_INCLUDE ARCANUM_HOST ARCANUM_SERVICE BEARER_AUDIENCE; do
+  for k in CADDY_PUBLIC CADDY_BEARER NGINX_PUBLIC NGINX_AUTH_HEADER NGINX_BEARER_DISPATCH NGINX_BEARER_LOCATION OAUTH2_BEARER OAUTH2_HOSTS OAUTH2_ENV APP_HOST_VAR AUTH_HOST_VAR INSTANCE APP APP_HOST ISSUER BACKEND PROXY_SERVICE CLIENT_SECRET_NAME COOKIE_SECRET_VAR REDIS_URL COOKIE_REFRESH COOKIE_EXPIRE SCOPE OAUTH2_PROXY_IMAGE CONFIG_DIR TLS_LINE APP_VAR NGINX_TLS_INCLUDE ARCANUM_HOST ARCANUM_SERVICE BEARER_AUDIENCE; do
     t=${t//@$k@/${!k}}
   done
   if [[ $t =~ @[A-Z_]+@ ]]; then

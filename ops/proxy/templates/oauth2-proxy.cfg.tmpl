@@ -18,8 +18,6 @@ cookie_csrf_expire = "30m"
 session_store_type = "redis"
 redis_connection_url = "@REDIS_URL@"
 
-redirect_url = "https://@APP_HOST@/oauth2/callback"
-whitelist_domains = ["@APP_HOST@"]
-@OAUTH2_BEARER@
+@OAUTH2_HOSTS@@OAUTH2_BEARER@
 # The cookie secret is passed through the environment, never from a file (decision 48:
 # a secret file breaks sessions in v7.12.0).

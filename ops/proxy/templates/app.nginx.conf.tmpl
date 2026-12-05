@@ -16,13 +16,24 @@ server {
 	server_name @APP_HOST@;
 	include @NGINX_TLS_INCLUDE@;
 
-	# oauth2-proxy endpoints: sign-in, callback, sign-out.
-	location /oauth2/ {
+	# oauth2-proxy endpoints: sign-in, callback, sign-out only. The session check
+	# and user info return the access token: only auth_request asks them (README,
+	# "oauth2-proxy's own routes").
+	location ~ ^/oauth2/(start|callback|sign_in|sign_out)$ {
 		proxy_pass http://@PROXY_SERVICE@:4180;
 		proxy_set_header Host $host;
 		proxy_set_header X-Forwarded-Proto https;
 		proxy_set_header X-Forwarded-For $remote_addr;
 		proxy_set_header X-Real-IP $remote_addr;
+		proxy_hide_header Authorization;
+		proxy_hide_header X-Auth-Request-Access-Token;
+		proxy_hide_header X-Auth-Request-User;
+		proxy_hide_header X-Auth-Request-Email;
+		proxy_hide_header X-Auth-Request-Groups;
+		proxy_hide_header X-Auth-Request-Preferred-Username;
+	}
+	location /oauth2/ {
+		return 404;
 	}
 
 	# The session check, for auth_request only: never reachable from outside.

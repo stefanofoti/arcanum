@@ -10,7 +10,7 @@ ops/proxy/render.sh app.env <instance's Compose project>
 | --- | --- |
 | `oauth2-proxy/<app>.cfg`, `.yaml` | oauth2-proxy: `__Host-<app>` cookie, `Secure`, `HttpOnly`, `SameSite=Lax`, refresh after 4 minutes, a 10-hour cookie (90 days with `OFFLINE_ACCESS=true`, below), Redis session store, PKCE S256, forward-auth mode, the Keycloak access token returned in `Authorization`, sign-out that ends the Keycloak session |
 | `oauth2-proxy.d/<app>.compose.yaml` | The Compose service. The cookie secret comes from the Compose environment (`OAUTH2_PROXY_COOKIE_SECRET_<APP>` in `.env`), never from a file (decision 48); Compose refuses to start without it |
-| `caddy/apps.d/<app>.caddy` | The Caddy site block: `/oauth2/*` to the proxy; requests with a bearer token straight to the backend, where the JWT middleware verifies them (WP 1.5), or through oauth2-proxy with `BEARER=proxy`; the `PUBLIC_PATHS` routes, if any, to the backend without a check; everything else through `forward_auth`, with a redirect to sign-in on `401` |
+| `caddy/apps.d/<app>.caddy` | The Caddy site block: `/oauth2/start`, `/callback`, `/sign_in` and `/sign_out` to the proxy, every other `/oauth2/` path `404` (below, "oauth2-proxy's own routes"); requests with a bearer token straight to the backend, where the JWT middleware verifies them (WP 1.5), or through oauth2-proxy with `BEARER=proxy`; the `PUBLIC_PATHS` routes, if any, to the backend without a check; everything else through `forward_auth`, with a redirect to sign-in on `401` |
 
 In the instance's `compose.yaml`:
 
@@ -23,6 +23,29 @@ In the instance's `compose.yaml`:
 In its Caddyfile: `import apps.d/*.caddy`, and mount `caddy/apps.d` into the Caddy container. Paths in an `extends:` file are relative to `oauth2-proxy.d/`, hence the default `CONFIG_DIR=../oauth2-proxy`.
 
 `app.example.env` lists the values. Required: `INSTANCE` (the realm), `APP` (the client id that `../realm/create.sh` made), `APP_HOST` (one host name per application, because of the `__Host-` cookie), `ISSUER`, `BACKEND` (`service:port`). The script refuses a `COOKIE_REFRESH` of 5 minutes or more (the access token lasts 5 minutes, decision 47), an issuer that is not of the instance's realm, and a Redis URL that is not `redis://` or `rediss://`.
+
+## Values read at start (`--runtime`)
+
+```
+ops/proxy/render.sh --runtime app.env <instance's Compose project>
+```
+
+With `--runtime` (Caddy edge only), the rendered files name no host: the containers read the host names from their environment when they start. A change of host name needs a recreate of the edge and oauth2-proxy, not a new render, and the rendered files can go in the instance's repository as they are.
+
+In the values file, give the names of the variables instead of the values: `APP_HOST_VAR` (default `<APP>_HOST`, upper case, `-` as `_`) and `AUTH_HOST_VAR` (default `AUTH_HOST`, the host of `ISSUER`). `APP_HOST` and `ISSUER` must not be set. `PUBLIC_PATHS` stays in the values file and is written into the Caddy block: the edge never takes a public route from its environment.
+
+| File | Reads at start |
+| --- | --- |
+| `caddy/apps.d/<app>.caddy` | `{$<APP_HOST_VAR>}` as the site address, from the edge's environment |
+| `oauth2-proxy.d/<app>.compose.yaml` | `OAUTH2_PROXY_REDIRECT_URL`, `OAUTH2_PROXY_WHITELIST_DOMAINS`, `ARCANUM_ISSUER` and, with `BEARER=proxy`, `OAUTH2_PROXY_EXTRA_JWT_ISSUERS`, built from `${<APP_HOST_VAR>}` and `${<AUTH_HOST_VAR>}` in the Compose environment (`.env`); Compose refuses to start without them |
+| `oauth2-proxy/<app>.yaml` | `${ARCANUM_ISSUER}`, replaced by oauth2-proxy when it loads its alpha configuration |
+
+Give the edge the host names the same way, so that Compose refuses to start it without them:
+
+```yaml
+    environment:
+      APP1_HOST: ${APP1_HOST:?set APP1_HOST in .env}
+```
 
 ## Long sessions
 
@@ -45,12 +68,16 @@ With `BEARER=proxy` and `BEARER_AUDIENCE` (the audience of the API's JWTs, e.g. 
 
 The client secret is the file `kc_<instance>_<app>` that `../realm/create.sh` writes; mount it as the Compose secret of the same name.
 
+## oauth2-proxy's own routes
+
+oauth2-proxy's session check (`/oauth2/auth`) and user info (`/oauth2/userinfo`) answer a valid cookie with the user's access token, which a script in the page could then use as a Bearer token (finding F-01). Only the edge's `forward_auth` or `auth_request` asks them. From outside, the edge passes only `/oauth2/start`, `/oauth2/callback`, `/oauth2/sign_in` and `/oauth2/sign_out`, and removes `Authorization` and `X-Auth-Request-*` from their answers; every other `/oauth2/` path is `404`, in any spelling (trailing slash, case, encoding, dot segments). Caddy matches the four routes with `path_regexp`: its `path` matcher ignores case.
+
 ## nginx instead of Caddy
 
 With `EDGE=nginx` and `NGINX_TLS_INCLUDE` (the file holding `ssl_certificate` and `ssl_certificate_key`), `render.sh` writes `nginx/apps.d/<app>.conf` instead of the Caddy block, and with `ARCANUM_HOST` also `nginx/arcanum.d/<instance>.conf`, the Arcanum callback route. Include both directories in the `http` context, and add a `default_server` that answers `404`, so that an unknown host does not fall to the first application (`../../prototype/nginx/nginx.conf`). `../onboard.sh` and `../decommission.sh` write and remove the callback route themselves when the instance file has `EDGE=nginx` (`../README.md`).
 
-The server block does what the Caddy block does: `/oauth2/*` to the proxy; a request with `Authorization: Bearer …` (any case) straight to the backend, or with `BEARER=proxy` through `auth_request` with its `Authorization` and a `401` instead of the sign-in redirect; the `PUBLIC_PATHS` routes as `location` blocks without `auth_request`; everything else through `auth_request` to `/oauth2/auth`, which is `internal` and receives no client `Authorization`; the backend gets only the `Authorization` of oauth2-proxy's answer (`proxy_set_header` replaces every client value; none when the answer has none); `401` redirects to sign-in; the session cookie refreshed by the check is passed on (`auth_request_set` of `Set-Cookie`). One difference: nginx (1.23 on) refuses a request with two `Authorization` headers with `400`, where Caddy keeps one. The callback route answers only `GET /v1/oauth/callback`; any other method or path is `404`.
+The server block does what the Caddy block does: only the four public `/oauth2/` routes to the proxy, the others `404`; a request with `Authorization: Bearer …` (any case) straight to the backend, or with `BEARER=proxy` through `auth_request` with its `Authorization` and a `401` instead of the sign-in redirect; the `PUBLIC_PATHS` routes as `location` blocks without `auth_request`; everything else through `auth_request` to `/oauth2/auth`, which is `internal` and receives no client `Authorization`; the backend gets only the `Authorization` of oauth2-proxy's answer (`proxy_set_header` replaces every client value; none when the answer has none); `401` redirects to sign-in; the session cookie refreshed by the check is passed on (`auth_request_set` of `Set-Cookie`). One difference: nginx (1.23 on) refuses a request with two `Authorization` headers with `400`, where Caddy keeps one. The callback route answers only `GET /v1/oauth/callback`; any other method or path is `404`.
 
 `../../prototype/scripts/t-nginx.sh` checks this on the prototype: sign-in through nginx, T1, T2, T4 headers, V1, V2, T19, a session refresh (`NGINX_REFRESH=1`), and onboarding and decommissioning with nginx (`NGINX_OPS=1`).
 
-`test.sh` renders three applications of two instances (one with `BEARER=proxy` and `PUBLIC_PATHS`) and checks cookies, secrets, bearer handling, public routes, refusals, `docker compose config`, `caddy validate` and, for `EDGE=nginx`, `nginx -t`, with no stack running. The prototype renders its application 1 from these templates (`prototype/scripts/init.sh`), so `t-browser.sh` (V1, V2, T4) and `t-session.sh` exercise them.
+`test.sh` renders three applications of two instances (one with `BEARER=proxy` and `PUBLIC_PATHS`) and one with `--runtime`, and checks cookies, secrets, bearer handling, public routes, refusals, `docker compose config`, `caddy validate` and, for `EDGE=nginx`, `nginx -t`. It then runs Caddy and nginx with the rendered files in front of a stand-in oauth2-proxy and checks 19 spellings of the `/oauth2/` routes. The prototype renders its application 1 from these templates (`prototype/scripts/init.sh`), so `t-browser.sh` (V1, V2, T4) and `t-session.sh` exercise them.
